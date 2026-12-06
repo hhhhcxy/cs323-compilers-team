@@ -1,3 +1,7 @@
+# CS323 团队仓库 · P5 与 P6
+
+当前默认分支是 P5。三位组员请先读 [P5 分工与启动说明](TEAM.md)，从此分支开始开发。另见 [P6 协作分支与基线迁移说明](https://github.com/hhhhcxy/cs323-compilers-team/tree/p6)。下方是课程提供的 P5 使用说明。
+
 # CS323 Project 5 — SPL → LLVM IR（Student Starter v9）
 
 本项目根据 SPL 源程序生成 LLVM IR，通过 LLVM Verifier、Clang 和固定 Runtime 运行，并按照可执行程序的实际输出评分。**评测不要求生成与教师相同的 IR 文本，也不强制使用指定的 IR Builder。**

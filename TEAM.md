@@ -29,5 +29,4 @@ make test
 make handin
 ```
 
-前两个程序应分别输出 42、7。make test 是完整 P5 的验收，起始框架仅覆盖一部分。用同一个提交生成提交包并标记 p5-final。P6 待 P5 完成后，从课程 project6 starter 导入 p5-final 的 Splc.g4 和 impl/，保留 P6 自己的固定框架。
-
+前两个程序应分别输出 42、7。make test 是完整 P5 的验收，起始框架仅覆盖一部分。用同一个提交生成提交包并标记 p5-final。P6 团队分支已搭好。P5 完成后，按 p6 分支 README 从 p5-final 同步 Splc.g4 和 impl/。
