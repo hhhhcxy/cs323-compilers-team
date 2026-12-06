@@ -1,24 +1,29 @@
 package impl;
+
 import generated.Splc;
-import generated.SplcBaseVisitor;
-/** Student-controlled implementation. The Visitor and StringBuilder are optional. */
-public class IRGenerator extends SplcBaseVisitor<Void> {
-    // OPTIONAL: you may remove, replace, or split this buffer.
-    private final StringBuilder ir = new StringBuilder();
-    protected void emit(String line) { ir.append(line).append('\n'); }
-    /** The ONLY required interface for the fixed framework. */
+
+public class IRGenerator {
     public String generate(Splc.ProgramContext tree) {
-        ir.setLength(0);
-        visit(tree);
-        return ir.toString();
+        Generation g = new Generation();
+        g.ir.moduleLine("declare i32 @read()");
+        g.ir.moduleLine("declare i32 @write(i32)");
+        g.ir.moduleLine("declare i32 @__spl_pow(i32, i32)");
+        for (var def : tree.globalDef()) {
+            if (def.functionDef() != null) g.functions.define(def.functionDef());
+            else g.storage.global(def);
+        }
+        return g.ir.render();
     }
-    @Override public Void visitProgram(Splc.ProgramContext ctx) {
-        // TODO: register symbols and types; translate global declarations, then functions.
-        // You can add # labeled alternatives in your own Splc.g4 to customize visitXXX.
-        return null;
-    }
-    @Override public Void visitFunctionDef(Splc.FunctionDefContext ctx) {
-        // TODO: LLVM IR function signature, parameters, blocks and terminators.
-        return null;
+}
+
+// Every generate call owns a fresh set of bindings, signatures and SSA names.
+final class Generation {
+    final IrBuilder ir = new IrBuilder();
+    final Storage storage = new Storage(this);
+    final Expressions expressions = new Expressions(this);
+    final Functions functions = new Functions(this);
+
+    static UnsupportedOperationException pending(String owner, org.antlr.v4.runtime.ParserRuleContext ctx) {
+        return new UnsupportedOperationException(owner + " pending at line " + ctx.start.getLine() + ": " + ctx.getText());
     }
 }
