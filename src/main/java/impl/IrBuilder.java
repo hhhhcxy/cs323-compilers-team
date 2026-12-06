@@ -2,6 +2,8 @@ package impl;
 
 final class IrBuilder {
     private final StringBuilder text = new StringBuilder();
+    private final StringBuilder entrySlots = new StringBuilder();
+    private int entryOffset;
     private int serial;
     private String block;
     private boolean terminated;
@@ -16,6 +18,8 @@ final class IrBuilder {
         moduleLine(header + " {");
         serial = 0;
         startBlock("entry");
+        entryOffset = text.length();
+        entrySlots.setLength(0);
     }
 
     void startBlock(String label) {
@@ -28,6 +32,14 @@ final class IrBuilder {
     void instruction(String line) {
         if (block == null || terminated) throw new IllegalStateException("No open block");
         moduleLine("  " + line);
+    }
+
+    // Only the allocation moves to entry. Initializers stay at the declaration.
+    Address allocate(Type type) {
+        if (block == null) throw new IllegalStateException("Allocation outside function");
+        String name = "%slot." + serial++;
+        entrySlots.append("  ").append(name).append(" = alloca ").append(type.llvm()).append('\n');
+        return new Address(type, name);
     }
 
     String result(String operation) {
@@ -47,6 +59,7 @@ final class IrBuilder {
     void ret(Value value) { terminate("ret " + value.typed()); }
     void endFunction() {
         if (!terminated) throw new IllegalStateException("Missing return or branch");
+        text.insert(entryOffset, entrySlots);
         moduleLine("}");
         block = null;
     }

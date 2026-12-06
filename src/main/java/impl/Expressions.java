@@ -10,7 +10,10 @@ final class Expressions {
     Value emitValue(Splc.ExpressionContext ctx) {
         if (ctx instanceof Splc.NumberExprContext n) return new Value(Type.Int.INSTANCE, n.getText());
         if (ctx instanceof Splc.ParenExprContext p) return emitValue(p.expression());
-        if (ctx instanceof Splc.NameExprContext) return g.storage.load(g.storage.emitAddress(ctx));
+        if (ctx instanceof Splc.NameExprContext || ctx instanceof Splc.IndexExprContext
+                || ctx instanceof Splc.MemberExprContext) {
+            return g.storage.load(g.storage.emitAddress(ctx));
+        }
         if (ctx instanceof Splc.AssignExprContext a) {
             Address dest = g.storage.emitAddress(a.expression(0));
             Value v = emitValue(a.expression(1));
