@@ -135,8 +135,8 @@ final class Expressions {
                 ? List.of() : ctx.argumentList().expression();
         StringJoiner operands = new StringJoiner(", ");
         for (int i = 0; i < arguments.size(); i++) {
-            Splc.ExpressionContext argument = arguments.get(i);
-            if (signature.parameters().get(i) instanceof Type.Array) {
+            Splc.ExpressionContext argument = arguments.get(i);// 实际传入的表达式
+            if (signature.parameters().get(i) instanceof Type.Array) {  //signature.parameters().get(i)是表示函数中第i个形参类型
                 Address address = g.storage.emitAddress(argument);
                 operands.add("ptr " + address.operand());
             } else {
