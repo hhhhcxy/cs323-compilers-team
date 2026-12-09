@@ -115,7 +115,7 @@ final class Expressions {
                 + right.operand() + ", %" + rightBlock + " ]");
     }
 
-    private String emitTruth(Splc.ExpressionContext ctx) {
+    String emitTruth(Splc.ExpressionContext ctx) {
         Value value = emitValue(ctx);
         return g.ir.result("icmp ne " + value.typed() + ", 0");
     }
@@ -143,7 +143,8 @@ final class Expressions {
                 operands.add(emitValue(argument).typed());
             }
         }
-        String call = "call " + signature.result().llvm() + " @" + name + "(" + operands + ")";
+        String call = "call " + signature.result().llvm() + " " + Functions.llvmSymbol(name)
+                + "(" + operands + ")";
         return new Value(signature.result(), g.ir.result(call));
     }
 }
