@@ -1,26 +1,40 @@
 package impl;
 
+import impl.ir.IrType;
+import impl.ir.Operand;
 import java.util.List;
 
 interface Type {
-    String llvm();
+    IrType toIr();
+
+    default String llvm() {
+        return toIr().llvm();
+    }
 
     enum Int implements Type {
         INSTANCE;
-        public String llvm() { return "i32"; }
+        @Override public IrType toIr() { return IrType.I32.INSTANCE; }
     }
+
     record Array(int length, Type element) implements Type {
-        public String llvm() { return "[" + length + " x " + element.llvm() + "]"; }
+        @Override public IrType toIr() {
+            return new IrType.Array(length, element.toIr());
+        }
     }
+
     record Struct(String name) implements Type {
-        public String llvm() { return "%struct." + name; }
+        @Override public IrType toIr() {
+            return new IrType.Struct(name);
+        }
     }
 }
 
-record Address(Type type, String operand) {}
-record Value(Type type, String operand) {
-    String typed() { return type.llvm() + " " + operand; }
-}
+record Address(Type type, Operand pointer) {}
+
+record Value(Type type, Operand operand) {}
+
 record Signature(Type result, List<Type> parameters) {
-    Signature { parameters = List.copyOf(parameters); }
+    Signature {
+        parameters = List.copyOf(parameters);
+    }
 }
