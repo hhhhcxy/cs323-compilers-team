@@ -28,7 +28,9 @@ final class ValueNumbering {
     private final ArrayList<Key> scope = new ArrayList<>();
     private final Map<Local, Operand> replacements = new HashMap<>();
     private final Map<Local, Inst> definitions = new HashMap<>();
+    private final Map<Local, String> defBlock = new HashMap<>();
     private final List<Inst> out = new ArrayList<>();
+    private String currentBlockLabel;
     private boolean changed;
 
     ValueNumbering(IrFunction fn) {
@@ -47,6 +49,7 @@ final class ValueNumbering {
                 continue;
             }
             BasicBlock block = frame.block();
+            currentBlockLabel = block.label();
             stack.push(new Frame(block, scope.size()));
             out.clear();
             for (Inst inst : block.instructions()) {
@@ -109,26 +112,62 @@ final class ValueNumbering {
             }
         } else if (inst instanceof Inst.ICmp cmp) {
             canonicalize(cmp);
-            if (cmp.left() instanceof IntConst a && cmp.right() instanceof IntConst b) {
+            if (cmp.left().equals(cmp.right())) {
+                replacement = Operand.i1(switch (cmp.pred()) {
+                    case EQ, SLE, SGE, ULE, UGE -> true;
+                    default -> false;
+                });
+            } else if (cmp.left() instanceof IntConst a && cmp.right() instanceof IntConst b) {
                 replacement = ConstantFolding.compare(cmp.pred(), a, b);
-            } else if (cmp.right() instanceof IntConst c && c.value() == 0) {
+            } else if (cmp.right() instanceof IntConst c) {
+                replacement = compareLimit(cmp, c);
                 Operand test = cmp.left();
-                if (definitions.get(test) instanceof Inst.Cast cast && cast.op() == Inst.CastOp.ZEXT)
+                boolean extended = false;
+                if (definitions.get(test) instanceof Inst.Cast cast && cast.op() == Inst.CastOp.ZEXT
+                        && cast.source().type() instanceof IrType.I1) {
                     test = cast.source();
-                if (test.type() instanceof IrType.I1 && cmp.pred() == Inst.CmpPred.NE) replacement = test;
-                if (test.type() instanceof IrType.I1 && cmp.pred() == Inst.CmpPred.EQ) {
-                    changed = true;
-                    process(new Inst.Binary(cmp.def(), XOR, test, Operand.i1(true)));
-                    return;
+                    extended = true;
+                }
+                if (replacement == null && test.type() instanceof IrType.I1 && (c.value() == 0
+                        || extended && c.value() == 1)
+                        && (cmp.pred() == Inst.CmpPred.EQ || cmp.pred() == Inst.CmpPred.NE)) {
+                    if ((cmp.pred() == Inst.CmpPred.EQ) == c.asBool()) {
+                        replacement = test;
+                    } else {
+                        changed = true;
+                        process(new Inst.Binary(cmp.def(), XOR, test, Operand.i1(true)));
+                        return;
+                    }
                 }
             }
         } else if (inst instanceof Inst.Cast cast && cast.source() instanceof IntConst c) {
             replacement = ConstantFolding.cast(cast, c);
         } else if (inst instanceof Inst.Select s) {
+            while (definitions.get(s.condition()) instanceof Inst.Binary xor && xor.op() == XOR
+                    && Operand.i1(true).equals(xor.right())) {
+                s = new Inst.Select(s.def(), xor.left(), s.falseValue(), s.trueValue());
+                inst = s;
+                changed = true;
+            }
             if (s.condition() instanceof IntConst c) replacement = c.asBool() ? s.trueValue() : s.falseValue();
             else if (s.trueValue().equals(s.falseValue())) replacement = s.trueValue();
+            else if (s.def().type() instanceof IrType.I1) {
+                if (Operand.i1(true).equals(s.trueValue()) && Operand.i1(false).equals(s.falseValue()))
+                    replacement = s.condition();
+                else if (Operand.i1(false).equals(s.trueValue()) && Operand.i1(true).equals(s.falseValue())) {
+                    changed = true;
+                    process(new Inst.Binary(s.def(), XOR, s.condition(), Operand.i1(true)));
+                    return;
+                }
+            } else if (Operand.i32(1).equals(s.trueValue()) && Operand.i32(0).equals(s.falseValue())) {
+                changed = true;
+                process(new Inst.Cast(s.def(), Inst.CastOp.ZEXT, s.condition()));
+                return;
+            }
         } else if (inst instanceof Inst.ExtractValue e) {
             replacement = forward(e);
+        } else if (inst instanceof Inst.Gep gep) {
+            replacement = foldGep(gep);
         } else if (inst instanceof Inst.Call call && ConstantFolding.isPow(inst)
                 && call.args().get(1) instanceof IntConst exponent) {
             Operand base = call.args().get(0);
@@ -152,8 +191,45 @@ final class ValueNumbering {
         if (replacement != null) replacements.put(inst.def(), replacement);
         else {
             definitions.put(inst.def(), inst);
+            defBlock.put(inst.def(), currentBlockLabel);
             out.add(inst);
         }
+    }
+
+    private static IntConst compareLimit(Inst.ICmp cmp, IntConst c) {
+        IrType type = cmp.left().type();
+        if (!(type instanceof IrType.I32 || type instanceof IrType.I64)) return null;
+        long min = type instanceof IrType.I32 ? Integer.MIN_VALUE : Long.MIN_VALUE;
+        long max = type instanceof IrType.I32 ? Integer.MAX_VALUE : Long.MAX_VALUE;
+        return switch (cmp.pred()) {
+            case SLT -> c.value() == min ? Operand.i1(false) : null;
+            case SGE -> c.value() == min ? Operand.i1(true) : null;
+            case SGT -> c.value() == max ? Operand.i1(false) : null;
+            case SLE -> c.value() == max ? Operand.i1(true) : null;
+            case ULT -> c.value() == 0 ? Operand.i1(false) : null;
+            case UGE -> c.value() == 0 ? Operand.i1(true) : null;
+            default -> null;
+        };
+    }
+
+    private Operand foldGep(Inst.Gep gep) {
+        if (gep.indices().size() != 1 || !(gep.indices().get(0) instanceof IntConst index)) return null;
+        if (index.value() == 0) return gep.basePtr();
+        while (definitions.get(gep.basePtr()) instanceof Inst.Gep prev
+                && prev.baseType().equals(gep.baseType()) && prev.indices().size() == 1
+                && prev.indices().get(0) instanceof IntConst inner && inner.type().equals(index.type())) {
+            IntConst sum = ConstantFolding.binary(ADD, inner, index);
+            // GEP sign-extends each index to the pointer index width before scaling.
+            // A wrapped narrow sum could change the address on a wider target.
+            if (index.type() instanceof IrType.I32 && (long) inner.asI32() + index.asI32() != sum.value()
+                    || index.type() instanceof IrType.I1 && index.asBool() && inner.asBool()) break;
+            gep.setBasePtr(prev.basePtr());
+            gep.indices().set(0, sum);
+            changed = true;
+            if (sum.value() == 0) return gep.basePtr();
+            index = sum;
+        }
+        return null;
     }
 
     private void expandPower(Local dest, Operand base, int n) {
@@ -206,7 +282,49 @@ final class ValueNumbering {
             y = b.right();
         }
         IrType type = b.def().type();
-        if (b.op() == SUB && x.equals(y)) return Operand.defaultZero(type);
+        Inst px = definitions.get(x), py = definitions.get(y);
+        switch (b.op()) {
+            case ADD -> {
+                if (px instanceof Inst.Binary prev && prev.op() == SUB && prev.right().equals(y))
+                    return prev.left();
+                if (py instanceof Inst.Binary prev && prev.op() == SUB && prev.right().equals(x))
+                    return prev.left();
+                if (py instanceof Inst.Binary neg && neg.op() == SUB && isZero(neg.left())) {
+                    b.setOp(SUB);
+                    b.setRight(neg.right());
+                    changed = true;
+                    return simplify(b);
+                }
+                if (px instanceof Inst.Binary neg && neg.op() == SUB && isZero(neg.left())) {
+                    b.setOp(SUB);
+                    b.setLeft(y);
+                    b.setRight(neg.right());
+                    changed = true;
+                    return simplify(b);
+                }
+            }
+            case SUB -> {
+                if (x.equals(y)) return Operand.defaultZero(type);
+                if (px instanceof Inst.Binary prev && prev.op() == ADD) {
+                    if (prev.right().equals(y)) return prev.left();
+                    if (prev.left().equals(y)) return prev.right();
+                }
+                if (py instanceof Inst.Binary neg && neg.op() == SUB && isZero(neg.left())) {
+                    if (isZero(x)) return neg.right();
+                    b.setOp(ADD);
+                    b.setRight(neg.right());
+                    changed = true;
+                    return simplify(b);
+                }
+            }
+            case AND, OR -> {
+                if (x.equals(y)) return x;
+            }
+            case XOR -> {
+                if (x.equals(y)) return Operand.defaultZero(type);
+            }
+            default -> {}
+        }
         if (!(y instanceof IntConst c)) return null;
         long v = c.value();
         switch (b.op()) {
@@ -226,16 +344,47 @@ final class ValueNumbering {
             case MUL -> {
                 if (v == 0) return c;
                 if (v == 1) return x;
-                if (v == -1) negate(b);
-                else if (v > 0 && (v & (v - 1)) == 0) {
+                if (v == -1) {
+                    negate(b);
+                    return simplify(b);
+                }
+                if (px instanceof Inst.Binary prev) {
+                    IntConst scale = multiplyScale(prev);
+                    if (scale != null) {
+                        b.setLeft(prev.left());
+                        b.setRight(ConstantFolding.binary(MUL, scale, c));
+                        changed = true;
+                        return simplify(b);
+                    }
+                    if (currentBlockLabel.equals(defBlock.get(x))
+                            && (prev.op() == ADD || prev.op() == SUB) && prev.right() instanceof IntConst offset
+                            && currentBlockLabel.equals(defBlock.get(prev.left()))
+                            && definitions.get(prev.left()) instanceof Inst.Binary inner) {
+                        scale = multiplyScale(inner);
+                        if (scale != null) return distributeMultiply(b, prev, inner, scale, offset, c);
+                    }
+                }
+                if (v > 0 && (v & (v - 1)) == 0) {
                     b.setOp(SHL);
                     b.setRight(new IntConst(Long.numberOfTrailingZeros(v), type));
                     changed = true;
                 }
             }
+            case AND -> {
+                if (v == 0) return c;
+                if (isAllOnes(c)) return x;
+            }
+            case OR -> {
+                if (v == 0) return x;
+                if (isAllOnes(c)) return c;
+            }
             case XOR -> {
+                if (v == 0) return x;
                 if (type instanceof IrType.I1 && c.asBool() && definitions.get(x) instanceof Inst.Binary prev
                         && prev.op() == XOR && c.equals(prev.right())) return prev.left();
+            }
+            case SHL, LSHR, ASHR -> {
+                if (v == 0) return x;
             }
             case SDIV, SREM -> {
                 if (type instanceof IrType.I1) return null;
@@ -248,6 +397,39 @@ final class ValueNumbering {
             default -> {}
         }
         return null;
+    }
+
+    private static boolean isZero(Operand operand) {
+        return operand instanceof IntConst c && c.value() == 0;
+    }
+
+    private static boolean isAllOnes(IntConst c) {
+        return c.value() == (c.type() instanceof IrType.I1 ? 1 : -1);
+    }
+
+    private static IntConst multiplyScale(Inst.Binary binary) {
+        if (!(binary.right() instanceof IntConst c)) return null;
+        if (binary.op() == MUL) return c;
+        if (binary.op() == SHL && c.value() >= 0 && c.value() < ConstantFolding.width(c.type()))
+            return new IntConst(1L << c.value(), c.type());
+        return null;
+    }
+
+    private Operand distributeMultiply(Inst.Binary b, Inst.Binary prev, Inst.Binary inner,
+                                       IntConst scale, IntConst offset, IntConst c) {
+        IrType type = b.def().type();
+        IntConst newScale = ConstantFolding.binary(MUL, scale, c);
+        IntConst signedOffset = prev.op() == ADD ? offset : new IntConst(-offset.value(), type);
+        IntConst newOffset = ConstantFolding.binary(MUL, signedOffset, c);
+        Local scaled = fn.freshReg(type);
+        process(new Inst.Binary(scaled, MUL, inner.left(), newScale));
+        Operand base = resolve(scaled);
+        if (newOffset.value() == 0) return base;
+        b.setOp(ADD);
+        b.setLeft(base);
+        b.setRight(newOffset);
+        changed = true;
+        return simplify(b);
     }
 
     private void negate(Inst.Binary b) {

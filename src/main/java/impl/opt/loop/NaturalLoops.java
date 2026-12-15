@@ -5,6 +5,7 @@ import impl.ir.CfgAnalysis;
 import impl.ir.Inst;
 import impl.ir.IrFunction;
 import impl.ir.IrModule;
+import impl.ir.IrType;
 import impl.ir.Operand;
 import impl.ir.Operand.Local;
 import java.util.ArrayDeque;
@@ -13,6 +14,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -22,7 +24,7 @@ final class NaturalLoops {
     private final IrFunction fn;
     private final Map<String, BasicBlock> blocks;
     private final Map<String, List<String>> preds;
-    private final Set<BasicBlock> guarded = new HashSet<>();
+    private final Map<BasicBlock, BasicBlock> guarded = new HashMap<>();
 
     NaturalLoops(IrFunction fn) {
         this.fn = fn;
@@ -65,12 +67,25 @@ final class NaturalLoops {
         for (Loop loop : loops) rotate(loop);
 
         if (!guarded.isEmpty()) {
+            refreshCfg();
             dom = CfgAnalysis.computeDominators(fn);
             loops = discover(dom);
         }
+        Set<BasicBlock> processed = new HashSet<>();
+        while (optimizeLoops(structs, dom, loops, processed)) {
+            refreshCfg();
+            mergeLinearBlocks();
+            dom = CfgAnalysis.computeDominators(fn);
+            loops = discover(dom);
+        }
+    }
+
+    private boolean optimizeLoops(Map<String, IrModule.StructDef> structs, CfgAnalysis.DominatorTree dom,
+                                  List<Loop> loops, Set<BasicBlock> processed) {
         int beforeSplit = fn.blocks().size();
         Map<BasicBlock, BasicBlock> entries = new HashMap<>();
         for (Loop loop : loops) {
+            if (processed.contains(loop.head())) continue;
             BasicBlock pre = preheader(loop);
             if (pre != null) entries.put(loop.head(), pre);
         }
@@ -80,14 +95,158 @@ final class NaturalLoops {
             BasicBlock pre = entries.get(loop.head());
             if (pre == null) continue;
             var body = members(loop.head(), loop.latches());
-            licm.hoist(body, pre, guarded.contains(pre), loop.latches());
+            licm.hoist(body, pre, guarded.get(pre) == loop.head(), loop.latches());
         }
+        boolean collapsed = false;
         for (Loop loop : loops) {
             BasicBlock head = loop.head(), pre = entries.get(head);
-            if (pre != null && loop.size() == 1 && preds.get(head.label()).size() == 2
-                    && head.terminator() instanceof Inst.Branch br && br.trueLabel().equals(head.label()))
-                Unroll.tryExpand(fn, pre, head, blocks.get(br.falseLabel()), br);
+            if (pre == null || loop.size() != 1 || loop.latches().size() != 1
+                    || preds.get(head.label()).size() != 2 || !(head.terminator() instanceof Inst.Branch br)
+                    || !br.trueLabel().equals(head.label()) || br.falseLabel().equals(head.label())) continue;
+            if (guarded.get(pre) == head) {
+                promoteMemory(licm, pre, head, br);
+                br = (Inst.Branch) head.terminator();
+            }
+            int before = fn.blocks().size();
+            collapsed |= Unroll.tryExpand(fn, pre, head, blocks.get(br.falseLabel()), br);
+            processed.add(head);
+            if (fn.blocks().size() > before) {
+                processed.addAll(fn.blocks().subList(before, fn.blocks().size()));
+            }
         }
+        return collapsed;
+    }
+
+    private void refreshCfg() {
+        CfgAnalysis.normalizeAndPruneUnreachable(fn);
+        blocks.clear();
+        blocks.putAll(fn.blockMap());
+        preds.clear();
+        preds.putAll(CfgAnalysis.predecessors(fn));
+    }
+
+    private void mergeLinearBlocks() {
+        Map<Operand, Operand> replacements = new HashMap<>();
+        for (BasicBlock block : CfgAnalysis.reversePostOrder(fn)) {
+            if (!blocks.containsKey(block.label())) continue;
+            while (block.terminator() instanceof Inst.Jump jump) {
+                BasicBlock next = blocks.get(jump.targetLabel());
+                if (next == block || next == fn.entryBlock() || preds.get(next.label()).size() != 1) break;
+                for (Inst.Phi phi : next.phis())
+                    replacements.put(phi.def(), phi.valueFrom(block.label()));
+                for (String succ : next.successors()) {
+                    List<String> incoming = preds.get(succ);
+                    incoming.set(incoming.indexOf(next.label()), block.label());
+                    for (Inst.Phi phi : blocks.get(succ).phis())
+                        phi.renamePredecessor(next.label(), block.label());
+                }
+                var code = block.instructions();
+                code.remove(code.size() - 1);
+                for (Inst inst : next.instructions()) if (!(inst instanceof Inst.Phi)) code.add(inst);
+                blocks.remove(next.label());
+                preds.remove(next.label());
+                BasicBlock guardedHead = guarded.remove(next);
+                if (guardedHead != null) guarded.put(block, guardedHead);
+            }
+        }
+        fn.blocks().removeIf(block -> !blocks.containsKey(block.label()));
+        if (replacements.isEmpty()) return;
+        for (BasicBlock block : fn.blocks()) {
+            for (Inst inst : block.instructions()) {
+                inst.replaceUses(value -> {
+                    while (replacements.containsKey(value)) value = replacements.get(value);
+                    return value;
+                });
+            }
+        }
+    }
+
+    private record Access(Operand address, IrType type, Inst.Load load) {}
+
+    private void promoteMemory(Licm licm, BasicBlock pre, BasicBlock loop, Inst.Branch br) {
+        Set<Operand> varying = new HashSet<>();
+        Set<Operand> candidates = new LinkedHashSet<>();
+        List<Access> accesses = new ArrayList<>();
+        for (Inst inst : loop.instructions()) {
+            if (inst instanceof Inst.Call call && !call.callee().equals("@__spl_pow")) return;
+            if (inst.def() != null) varying.add(inst.def());
+            if (inst instanceof Inst.Load load) {
+                accesses.add(new Access(load.address(), load.dest().type(), load));
+            } else if (inst instanceof Inst.Store store) {
+                accesses.add(new Access(store.address(), store.value().type(), null));
+                if (store.value().type() instanceof IrType.I32) candidates.add(store.address());
+            }
+        }
+        candidates.removeAll(varying);
+        if (candidates.isEmpty()) return;
+
+        Set<Operand> escapes = new HashSet<>();
+        for (BasicBlock block : fn.blocks()) {
+            if (block == loop) continue;
+            for (Inst inst : block.instructions())
+                for (Operand use : inst.uses())
+                    if (varying.contains(use)) escapes.add(use);
+        }
+        List<Operand> promoted = new ArrayList<>();
+        for (Operand ptr : candidates) {
+            boolean safe = true;
+            for (Access access : accesses) {
+                if (ptr.equals(access.address())) {
+                    if (!(access.type() instanceof IrType.I32)
+                            || access.load() != null && escapes.contains(access.load().dest())) {
+                        safe = false;
+                        break;
+                    }
+                } else if (licm.mayAliasAddresses(access.address(), access.type(), ptr, IrType.I32.INSTANCE)) {
+                    safe = false;
+                    break;
+                }
+            }
+            if (safe) promoted.add(ptr);
+            if (promoted.size() == 4) break;
+        }
+        if (promoted.isEmpty()) return;
+
+        BasicBlock exit = blocks.get(br.falseLabel());
+        BasicBlock sink = new BasicBlock(fn.freshLabel("storeExit"));
+        addBlock(sink);
+        terminate(loop, new Inst.Branch(br.condition(), br.trueLabel(), sink.label()));
+        terminate(sink, new Inst.Jump(exit.label()));
+        for (Inst.Phi phi : exit.phis()) phi.renamePredecessor(loop.label(), sink.label());
+        for (Operand ptr : promoted) promoteAddress(pre, loop, sink, ptr);
+    }
+
+    private void promoteAddress(BasicBlock pre, BasicBlock loop, BasicBlock sink, Operand ptr) {
+        Operand initial = Operand.i32(0);
+        Local phiReg = fn.freshReg(IrType.I32.INSTANCE);
+        Operand current = phiReg;
+        boolean stored = false;
+        Map<Operand, Operand> forwarded = new HashMap<>();
+        var it = loop.instructions().iterator();
+        while (it.hasNext()) {
+            Inst inst = it.next();
+            if (inst instanceof Inst.Phi) continue;
+            inst.replaceUses(v -> forwarded.getOrDefault(v, v));
+            if (inst instanceof Inst.Load load && load.address().equals(ptr)) {
+                if (!stored && initial instanceof Operand.IntConst) {
+                    Local loaded = fn.freshReg(IrType.I32.INSTANCE);
+                    pre.insertBeforeTerminator(new Inst.Load(loaded, ptr));
+                    initial = loaded;
+                }
+                forwarded.put(load.dest(), current);
+                it.remove();
+            } else if (inst instanceof Inst.Store store && store.address().equals(ptr)) {
+                stored = true;
+                current = store.value();
+                it.remove();
+            }
+        }
+        // Backedge phi uses and earlier promotions' exit stores can read a
+        // deleted load even when they precede it in the instruction walk.
+        for (Inst.Phi phi : loop.phis()) phi.replaceUses(v -> forwarded.getOrDefault(v, v));
+        for (Inst inst : sink.instructions()) inst.replaceUses(v -> forwarded.getOrDefault(v, v));
+        loop.addPhi(merge(phiReg, initial, pre, current, loop));
+        sink.insertBeforeTerminator(new Inst.Store(current, ptr));
     }
 
     private void addBlock(BasicBlock b) {
@@ -187,11 +346,16 @@ final class NaturalLoops {
         for (Inst inst : tests) {
             Local def = inst.def();
             Local start = fn.freshReg(def.type()), back = fn.freshReg(def.type());
-            head.insertBeforeTerminator(inst.copyWith(start, v -> initial.getOrDefault(v, v), s -> s));
+            Inst guardTest = inst.copyWith(start, v -> initial.getOrDefault(v, v), s -> s);
+            Operand startValue = start;
+            if (def.equals(br.condition()) && guardTest instanceof Inst.ICmp cmp
+                    && cmp.left() instanceof Operand.IntConst left && cmp.right() instanceof Operand.IntConst right)
+                startValue = Operand.i1(Unroll.evalInt(cmp.pred(), left, right));
+            else head.insertBeforeTerminator(guardTest);
             latch.insertBeforeTerminator(inst.copyWith(back, v -> next.getOrDefault(v, v), s -> s));
-            initial.put(def, start);
+            initial.put(def, startValue);
             next.put(def, back);
-            if (needed.contains(def)) carried.add(merge(def, start, pre, back, latch));
+            if (needed.contains(def)) carried.add(merge(def, startValue, pre, back, latch));
         }
         for (Inst.Phi phi : phis) {
             Local def = phi.def();
@@ -203,9 +367,11 @@ final class NaturalLoops {
         addBlock(join);
         terminate(pre, new Inst.Jump(first.label()));
         terminate(join, new Inst.Jump(exit.label()));
-        terminate(head, new Inst.Branch(initial.getOrDefault(br.condition(), br.condition()), pre.label(), join.label()));
+        Operand cond = initial.getOrDefault(br.condition(), br.condition());
+        if (cond instanceof Operand.IntConst c) terminate(head, new Inst.Jump(c.asBool() ? pre.label() : join.label()));
+        else terminate(head, new Inst.Branch(cond, pre.label(), join.label()));
         terminate(latch, new Inst.Branch(next.getOrDefault(br.condition(), br.condition()), first.label(), join.label()));
-        guarded.add(pre);
+        guarded.put(pre, first);
     }
 
     static Inst.Phi merge(Local def, Operand a, BasicBlock fromA, Operand b, BasicBlock fromB) {

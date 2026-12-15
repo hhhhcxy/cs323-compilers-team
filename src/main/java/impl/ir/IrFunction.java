@@ -88,7 +88,9 @@ public final class IrFunction {
         for (Operand.Local p : parameters) {
             params.add(p.typed());
         }
-        sb.append("define ").append(returnType.llvm()).append(' ').append(name)
+        sb.append("define ");
+        if (!name.equals("@main0")) sb.append("internal ");
+        sb.append(returnType.llvm()).append(' ').append(name)
           .append('(').append(params).append(") {\n");
         for (BasicBlock bb : blocks) {
             sb.append(bb.label()).append(":\n");

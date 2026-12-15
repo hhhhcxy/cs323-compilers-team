@@ -50,6 +50,7 @@ public final class ScalarOptPass implements OptimizationPass {
             }
             // Delay expansion so quotient and remainder share the same numerator
             // and the final numbering pass can reuse their quotient calculation.
+            // In the full pipeline, memory forwarding also uses the original GEPs.
             if (lowerConstantDiv && new ConstantDivision(fn).lower()) {
                 new ValueNumbering(fn).run();
                 eliminateDead(fn);

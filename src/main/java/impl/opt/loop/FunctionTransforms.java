@@ -18,10 +18,10 @@ import java.util.Map;
 import java.util.Set;
 
 final class FunctionTransforms {
-    private static final int MAX_CALLEE = 45;
-    private static final int MAX_CALLER = 500;
-    private static final long MAX_CALLEE_STACK_BYTES = 512;
-    private static final long MAX_INLINED_STACK_BYTES = 4096;
+    private static final int MAX_CALLEE = 85;
+    private static final int MAX_CALLER = 900;
+    private static final long MAX_CALLEE_STACK_BYTES = 1024;
+    private static final long MAX_INLINED_STACK_BYTES = 8192;
 
     private FunctionTransforms() {}
 
@@ -74,37 +74,94 @@ final class FunctionTransforms {
         return true;
     }
 
-    static void eliminateTailCalls(IrFunction fn) {
-        List<BasicBlock> tails = new ArrayList<>();
-        for (BasicBlock block : fn.blocks()) {
+    private record Tail(Inst.Call call, Inst.Binary update) {}
+
+    private static Tail tailResult(IrFunction fn, BasicBlock block, Operand value) {
+        var code = block.instructions();
+        int last = code.size() - 2;
+        if (last < 0) return null;
+        Inst.Binary update = null;
+        if (fn.returnType() instanceof IrType.I32 && code.get(last) instanceof Inst.Binary bin
+                && bin.def().equals(value) && bin.op().isCommutative()) {
+            update = bin;
+            last--;
+        }
+        if (last < 0 || !(code.get(last) instanceof Inst.Call call) || !call.callee().equals(fn.name())
+                || call.def() == null || !matches(call, fn)) return null;
+        if (update == null ? call.def().equals(value)
+                : update.left().equals(call.def()) != update.right().equals(call.def())) {
+            return new Tail(call, update);
+        }
+        return null;
+    }
+
+    private static void splitTailReturns(IrFunction fn) {
+        var blocks = fn.blockMap();
+        var it = fn.blocks().iterator();
+        while (it.hasNext()) {
+            BasicBlock block = it.next();
             var code = block.instructions();
-            if (code.size() >= 2 && block.terminator() instanceof Inst.Ret ret
-                    && code.get(code.size() - 2) instanceof Inst.Call call
-                    && call.callee().equals(fn.name()) && ret.value().equals(call.def()) && matches(call, fn))
-                tails.add(block);
+            if (code.size() != 2 || !(code.get(0) instanceof Inst.Phi phi)
+                    || !(block.terminator() instanceof Inst.Ret ret) || !phi.def().equals(ret.value())) continue;
+            for (Inst.PhiIncoming incoming : List.copyOf(phi.incomings())) {
+                BasicBlock pred = blocks.get(incoming.blockLabel());
+                if (pred != null && pred != block && pred.terminator() instanceof Inst.Jump jump
+                        && jump.targetLabel().equals(block.label()) && tailResult(fn, pred, incoming.value()) != null) {
+                    pred.setTerminator(new Inst.Ret(incoming.value()));
+                    phi.removePredecessor(pred.label());
+                }
+            }
+            if (phi.incomings().isEmpty() && block != fn.entryBlock()) {
+                it.remove();
+                blocks.remove(block.label());
+            }
+        }
+    }
+
+    static void eliminateTailCalls(IrFunction fn) {
+        splitTailReturns(fn);
+        Map<BasicBlock, Tail> tails = new HashMap<>();
+        Set<Operand> tailResults = new HashSet<>();
+        Inst.BinOp accOp = null;
+        for (BasicBlock block : fn.blocks()) {
+            if (!(block.terminator() instanceof Inst.Ret ret)) continue;
+            Tail tail = tailResult(fn, block, ret.value());
+            if (tail == null) continue;
+            if (tail.update() != null) {
+                if (accOp != null && accOp != tail.update().op()) return;
+                accOp = tail.update().op();
+                tailResults.add(tail.update().def());
+            }
+            tails.put(block, tail);
+            tailResults.add(tail.call().def());
         }
         if (tails.isEmpty()) return;
 
-        List<Inst.Call> recursive = new ArrayList<>();
         Map<Operand, Operand> bases = new HashMap<>();
         List<Inst.Alloca> slots = new ArrayList<>();
+        int recursive = 0;
         for (BasicBlock block : fn.blocks()) {
             for (Inst inst : block.instructions()) {
+                // Each deleted definition must have exactly its expected use.
+                for (Operand use : inst.uses()) {
+                    if (tailResults.contains(use) && !expectedTailUse(tails.get(block), inst, use)) return;
+                }
                 if (inst instanceof Inst.Alloca slot) {
                     if (slot.allocatedType() instanceof IrType.Array) return;
                     slots.add(slot);
                 } else if (inst instanceof Inst.Gep gep) {
                     bases.put(gep.def(), gep.basePtr());
                 } else if (inst instanceof Inst.Call call && call.callee().equals(fn.name())) {
-                    recursive.add(call);
+                    recursive++;
                 }
             }
         }
+        if (recursive != tails.size()) return;
         // Only external roots are safe across frame reuse. Unknown pointer provenance
         // (including a phi that might select an address in this frame) is unsafe.
         if (!slots.isEmpty()) {
-            for (Inst.Call call : recursive) {
-                for (Operand arg : call.args()) {
+            for (Tail tail : tails.values()) {
+                for (Operand arg : tail.call().args()) {
                     if (!(arg.type() instanceof IrType.Ptr)) continue;
                     while (bases.containsKey(arg)) arg = bases.get(arg);
                     if (!(arg instanceof Operand.Global) && !fn.parameters().contains(arg)) return;
@@ -123,21 +180,61 @@ final class FunctionTransforms {
             args.put(param, current);
             phis.add(new Inst.Phi(current, List.of(new Inst.PhiIncoming(param, entry.label()))));
         }
+        Inst.Phi accumulator = null;
+        if (accOp != null) {
+            Operand identity = switch (accOp) {
+                case ADD, XOR, OR -> Operand.i32(0);
+                case MUL -> Operand.i32(1);
+                case AND -> Operand.i32(-1);
+                default -> throw new AssertionError(accOp);
+            };
+            accumulator = new Inst.Phi(fn.freshReg(IrType.I32.INSTANCE),
+                    List.of(new Inst.PhiIncoming(identity, entry.label())));
+        }
         // Keep initialization stores in the header. Rewrite recursive actuals too,
         // before taking snapshots for the simultaneous parameter assignment.
         for (BasicBlock block : fn.blocks()) {
             block.instructions().removeIf(i -> i instanceof Inst.Alloca);
             for (Inst inst : block.instructions()) inst.replaceUses(v -> args.getOrDefault(v, v));
         }
-        for (BasicBlock tail : tails) {
-            var code = tail.instructions();
-            Inst.Call call = (Inst.Call) code.remove(code.size() - 2);
+        for (BasicBlock block : fn.blocks()) {
+            Tail tail = tails.get(block);
+            if (tail == null) {
+                if (accumulator != null && block.terminator() instanceof Inst.Ret ret) {
+                    Local combined = fn.freshReg(IrType.I32.INSTANCE);
+                    block.insertBeforeTerminator(new Inst.Binary(combined, accOp, accumulator.def(), ret.value()));
+                    ret.setValue(combined);
+                }
+                continue;
+            }
+            Inst.Call call = tail.call();
+            block.instructions().remove(call);
             for (int i = 0; i < phis.size(); i++)
-                phis.get(i).incomings().add(new Inst.PhiIncoming(call.args().get(i), tail.label()));
-            tail.setTerminator(new Inst.Jump(header.label()));
+                phis.get(i).incomings().add(new Inst.PhiIncoming(call.args().get(i), block.label()));
+            if (accumulator != null) {
+                Operand next = accumulator.def();
+                Inst.Binary update = tail.update();
+                if (update != null) {
+                    Operand term = update.left().equals(call.def()) ? update.right() : update.left();
+                    block.instructions().remove(update);
+                    Local combined = fn.freshReg(IrType.I32.INSTANCE);
+                    block.insertBeforeTerminator(new Inst.Binary(combined, accOp, next, term));
+                    next = combined;
+                }
+                accumulator.incomings().add(new Inst.PhiIncoming(next, block.label()));
+            }
+            block.setTerminator(new Inst.Jump(header.label()));
         }
         header.instructions().addAll(0, phis);
+        if (accumulator != null) header.addPhi(accumulator);
         fn.blocks().add(0, entry);
+    }
+
+    private static boolean expectedTailUse(Tail tail, Inst user, Operand value) {
+        if (tail == null) return false;
+        if (tail.update() == null) return user instanceof Inst.Ret && value.equals(tail.call().def());
+        return user == tail.update() && value.equals(tail.call().def())
+                || user instanceof Inst.Ret && value.equals(tail.update().def());
     }
 
     // Iterative Kosaraju. Reverse SCC order visits callees before their callers
@@ -146,6 +243,7 @@ final class FunctionTransforms {
 
     static void inline(IrModule module) {
         var functions = module.functionMap();
+        Map<String, Integer> callSiteCount = new HashMap<>();
         Map<IrFunction, List<IrFunction>> edges = new HashMap<>(), reverse = new HashMap<>();
         for (IrFunction fn : module.functions()) {
             edges.put(fn, new ArrayList<>());
@@ -155,6 +253,7 @@ final class FunctionTransforms {
             for (BasicBlock block : fn.blocks()) {
                 for (Inst inst : block.instructions()) {
                     if (!(inst instanceof Inst.Call call)) continue;
+                    callSiteCount.merge(call.callee(), 1, Integer::sum);
                     IrFunction target = functions.get(call.callee());
                     if (target == null) continue;
                     edges.get(fn).add(target);
@@ -179,11 +278,17 @@ final class FunctionTransforms {
                 size = (int) state[0];
                 stackBytes = state[1];
             }
-            if (size > MAX_CALLEE || stackBytes > MAX_CALLEE_STACK_BYTES
+            boolean extended = size <= 160 && (callSiteCount.getOrDefault(fn.name(), 0) == 1 || hasStructSignature(fn));
+            if (size > MAX_CALLEE && !extended || stackBytes > MAX_CALLEE_STACK_BYTES
                     || recursive.contains(fn) || fn.name().equals("@main0")) continue;
             long returns = fn.blocks().stream().filter(b -> b.terminator() instanceof Inst.Ret).count();
             if (returns > 0) eligible.put(fn.name(), new Callee(fn, size, stackBytes, returns > 1));
         }
+    }
+
+    private static boolean hasStructSignature(IrFunction fn) {
+        return fn.returnType() instanceof IrType.Struct
+                || fn.parameters().stream().anyMatch(p -> p.type() instanceof IrType.Struct);
     }
 
     private static List<IrFunction> bottomUp(IrModule module, Map<IrFunction, List<IrFunction>> edges,

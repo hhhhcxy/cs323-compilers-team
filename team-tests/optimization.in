@@ -1,0 +1,62 @@
+CASES 8
+=== SOURCE ===
+int state;
+int touch(int change) {
+    state = state + change;
+    return state;
+}
+int main0() {
+    int count = read();
+    int seed = read();
+    int index = count;
+    int sum = seed;
+    int other = 7;
+    int saved[16];
+    saved[1] = 0;
+    state = seed;
+    while (index > 0) {
+        sum = sum + index;
+        other = other - seed;
+        index = index - 1;
+    }
+    write(sum);
+    write(other);
+    index = 0;
+    while (index < count) {
+        if (index % 3 == 0) {
+            state = state + index;
+        } else {
+            state = state - 2;
+        }
+        index = index + 1;
+    }
+    write(touch(5));
+    write(state);
+    index = count;
+    while (index >= 1) {
+        saved[index] = state;
+        state = (state % 97 + seed % 97) % 97;
+        index = index - 1;
+    }
+    write(saved[1]);
+    write(state);
+    write(seed % -64);
+    return 0;
+}
+=== INPUT 1 ===
+0 -2147483648
+=== INPUT 2 ===
+1 2147483647
+=== INPUT 3 ===
+3 -96
+=== INPUT 4 ===
+4 96
+=== INPUT 5 ===
+5 -1
+=== INPUT 6 ===
+8 31
+=== INPUT 7 ===
+9 0
+=== INPUT 8 ===
+15 -123456
+=== END ===
