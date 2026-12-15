@@ -36,6 +36,7 @@ public final class ScalarOptPass implements OptimizationPass {
 
     @Override
     public void run(IrModule module) {
+        InterprocConstProp.run(module);
         for (IrFunction fn : module.functions()) {
             if (fn.blocks().isEmpty()) continue;
             fn.syncSerialFloor();
@@ -51,9 +52,12 @@ public final class ScalarOptPass implements OptimizationPass {
             // Delay expansion so quotient and remainder share the same numerator
             // and the final numbering pass can reuse their quotient calculation.
             // In the full pipeline, memory forwarding also uses the original GEPs.
-            if (lowerConstantDiv && new ConstantDivision(fn).lower()) {
-                new ValueNumbering(fn).run();
-                eliminateDead(fn);
+            if (lowerConstantDiv) {
+                if (new ConstantDivision(fn).lower()) {
+                    new ValueNumbering(fn).run();
+                    eliminateDead(fn);
+                }
+                RegPressureSchedule.run(fn);
             }
         }
     }

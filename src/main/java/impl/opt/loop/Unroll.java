@@ -24,7 +24,8 @@ final class Unroll {
     private Unroll() {}
 
     // A true result means the backedge was removed.
-    static boolean tryExpand(IrFunction fn, BasicBlock pre, BasicBlock body, BasicBlock exit, Inst.Branch br) {
+    static boolean tryExpand(IrFunction fn, BasicBlock pre, BasicBlock body, BasicBlock exit, Inst.Branch br,
+                             boolean preferPointerLsr) {
         if (body.instructions().size() > 48) return false;
         Map<Operand, Inst> defs = new HashMap<>();
         Map<Operand, Integer> uses = new HashMap<>();
@@ -58,6 +59,7 @@ final class Unroll {
             int exactTrips = constantTrips(counter);
             int workInsts = body.instructions().size() - phis.size() - 1;
             boolean full = exactTrips > 0 && exactTrips * workInsts <= 140;
+            if (!full && preferPointerLsr) return false;
             if (!full && (step < -1024 || step > 1024)) continue;
             Set<Operand> escapes = new HashSet<>();
             for (BasicBlock block : fn.blocks()) {
@@ -77,7 +79,7 @@ final class Unroll {
         return false;
     }
 
-    private static int constStep(Inst.Binary update, Operand iv) {
+    static int constStep(Inst.Binary update, Operand iv) {
         if (update.op() == BinOp.ADD) {
             Operand step = update.left().equals(iv) ? update.right()
                     : update.right().equals(iv) ? update.left() : null;
@@ -120,7 +122,7 @@ final class Unroll {
         return 0;
     }
 
-    private static Map<Operand, Operand> cloneLane(IrFunction fn, BasicBlock source, BasicBlock dest,
+    static Map<Operand, Operand> cloneLane(IrFunction fn, BasicBlock source, BasicBlock dest,
                                                     Map<Operand, Operand> inputs, Set<Inst> skip) {
         Map<Operand, Operand> values = new HashMap<>(inputs);
         for (Inst inst : source.instructions()) {
@@ -132,7 +134,7 @@ final class Unroll {
         return values;
     }
 
-    private static Map<Operand, Operand> nextInputs(List<Inst.Phi> phis, BasicBlock source,
+    static Map<Operand, Operand> nextInputs(List<Inst.Phi> phis, BasicBlock source,
                                                      Map<Operand, Operand> values) {
         // Every backedge input reads from the same lane, including phi swaps.
         Map<Operand, Operand> next = new HashMap<>();
@@ -165,13 +167,13 @@ final class Unroll {
         }
     }
 
-    private static Local binary(IrFunction fn, BasicBlock block, BinOp op, Operand a, Operand b) {
+    static Local binary(IrFunction fn, BasicBlock block, BinOp op, Operand a, Operand b) {
         Local result = fn.freshReg(a.type());
         block.insertBeforeTerminator(new Inst.Binary(result, op, a, b));
         return result;
     }
 
-    private static Local compare(IrFunction fn, BasicBlock block, CmpPred pred, Operand a, Operand b) {
+    static Local compare(IrFunction fn, BasicBlock block, CmpPred pred, Operand a, Operand b) {
         Local result = fn.freshReg(IrType.I1.INSTANCE);
         block.insertBeforeTerminator(new Inst.ICmp(result, pred, a, b));
         return result;
@@ -227,17 +229,20 @@ final class Unroll {
         Map<Operand, Operand> last = entry;
         for (int lane = 0; lane < factor; lane++) {
             last = cloneLane(fn, tail, main, carried, skip);
-            for (TreeReduction tree : trees) tree.terms().add(last.getOrDefault(tree.term(), tree.term()));
+            for (TreeReduction tree : trees) {
+                Operand cur = last.getOrDefault(tree.term(), tree.term());
+                Operand[] pending = tree.pending();
+                int level = 0;
+                while (pending[level] != null) {
+                    cur = binary(fn, main, tree.update().op(), pending[level], cur);
+                    pending[level++] = null;
+                }
+                pending[level] = cur;
+            }
             carried = nextInputs(phis, tail, last);
         }
         for (TreeReduction tree : trees) {
-            List<Operand> terms = tree.terms();
-            BinOp op = tree.update().op();
-            for (int width = factor; width > 1; width /= 2) {
-                for (int i = 0; i < width; i += 2)
-                    terms.set(i / 2, binary(fn, main, op, terms.get(i), terms.get(i + 1)));
-            }
-            Operand result = binary(fn, main, op, entry.get(tree.phi().def()), terms.get(0));
+            Operand result = binary(fn, main, tree.update().op(), entry.get(tree.phi().def()), tree.pending()[shift]);
             carried.put(tree.phi().def(), result);
             last.put(tree.update().def(), result);
         }
@@ -260,7 +265,7 @@ final class Unroll {
         fn.blocks().addAll(List.of(main, rem, done));
     }
 
-    private record TreeReduction(Inst.Phi phi, Inst.Binary update, Operand term, List<Operand> terms) {}
+    private record TreeReduction(Inst.Phi phi, Inst.Binary update, Operand term, Operand[] pending) {}
 
     private static List<TreeReduction> findTreeReductions(BasicBlock tail, List<Inst.Phi> phis,
                                                           Counter counter, Map<Operand, Inst> defs,
@@ -274,7 +279,7 @@ final class Unroll {
                     || !update.op().isCommutative() || uses.getOrDefault(update.def(), 0) != 1) continue;
             boolean left = update.left().equals(acc), right = update.right().equals(acc);
             if (left != right)
-                trees.add(new TreeReduction(phi, update, left ? update.right() : update.left(), new ArrayList<>()));
+                trees.add(new TreeReduction(phi, update, left ? update.right() : update.left(), new Operand[4]));
         }
         return trees;
     }

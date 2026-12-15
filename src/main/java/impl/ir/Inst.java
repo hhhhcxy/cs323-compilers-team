@@ -8,6 +8,7 @@ import java.util.function.Function;
 
 public sealed abstract class Inst permits Inst.Alloca, Inst.Load, Inst.Store, Inst.Gep,
         Inst.Binary, Inst.ICmp, Inst.Cast, Inst.Select, Inst.ExtractValue, Inst.InsertValue,
+        Inst.InsertElement, Inst.ExtractElement, Inst.ShuffleVector,
         Inst.Phi, Inst.Call, Inst.Jump, Inst.Branch, Inst.Ret {
 
     public enum BinOp {
@@ -134,14 +135,21 @@ public sealed abstract class Inst permits Inst.Alloca, Inst.Load, Inst.Store, In
     public static final class Load extends Inst {
         private final Operand.Local dest;
         private Operand address;
+        private final int align;
 
         public Load(Operand.Local dest, Operand address) {
+            this(dest, address, 0);
+        }
+
+        public Load(Operand.Local dest, Operand address, int align) {
             this.dest = Objects.requireNonNull(dest);
             this.address = Objects.requireNonNull(address);
+            this.align = align;
         }
 
         public Operand.Local dest() { return dest; }
         public Operand address() { return address; }
+        public int align() { return align; }
         public void setAddress(Operand address) { this.address = Objects.requireNonNull(address); }
         @Override public Operand.Local def() { return dest; }
         @Override public List<Operand> uses() { return List.of(address); }
@@ -149,25 +157,33 @@ public sealed abstract class Inst permits Inst.Alloca, Inst.Load, Inst.Store, In
             address = Objects.requireNonNull(mapper.apply(address));
         }
         @Override public Inst copyWith(Operand.Local newDef, Function<Operand, Operand> opMap, Function<String, String> lblMap) {
-            return new Load(newDef, opMap.apply(address));
+            return new Load(newDef, opMap.apply(address), align);
         }
         @Override public String render() {
-            return dest.llvm() + " = load " + dest.type().llvm() + ", ptr " + address.llvm();
+            String base = dest.llvm() + " = load " + dest.type().llvm() + ", ptr " + address.llvm();
+            return align > 0 ? (base + ", align " + align) : base;
         }
     }
 
     public static final class Store extends Inst {
         private Operand value;
         private Operand address;
+        private final int align;
 
         public Store(Operand value, Operand address) {
+            this(value, address, 0);
+        }
+
+        public Store(Operand value, Operand address, int align) {
             this.value = Objects.requireNonNull(value);
             this.address = Objects.requireNonNull(address);
+            this.align = align;
         }
 
         public Operand value() { return value; }
         public void setValue(Operand value) { this.value = Objects.requireNonNull(value); }
         public Operand address() { return address; }
+        public int align() { return align; }
         public void setAddress(Operand address) { this.address = Objects.requireNonNull(address); }
         @Override public Operand.Local def() { return null; }
         @Override public List<Operand> uses() { return List.of(value, address); }
@@ -176,10 +192,11 @@ public sealed abstract class Inst permits Inst.Alloca, Inst.Load, Inst.Store, In
             address = Objects.requireNonNull(mapper.apply(address));
         }
         @Override public Inst copyWith(Operand.Local newDef, Function<Operand, Operand> opMap, Function<String, String> lblMap) {
-            return new Store(opMap.apply(value), opMap.apply(address));
+            return new Store(opMap.apply(value), opMap.apply(address), align);
         }
         @Override public String render() {
-            return "store " + value.typed() + ", ptr " + address.llvm();
+            String base = "store " + value.typed() + ", ptr " + address.llvm();
+            return align > 0 ? (base + ", align " + align) : base;
         }
     }
 
@@ -422,6 +439,103 @@ public sealed abstract class Inst permits Inst.Alloca, Inst.Load, Inst.Store, In
         @Override public String render() {
             return dest.llvm() + " = insertvalue " + aggregate.typed() + ", "
                     + element.typed() + ", " + index;
+        }
+    }
+
+    public static final class InsertElement extends Inst {
+        private final Operand.Local dest;
+        private Operand vector;
+        private Operand element;
+        private Operand index;
+
+        public InsertElement(Operand.Local dest, Operand vector, Operand element, Operand index) {
+            this.dest = Objects.requireNonNull(dest);
+            this.vector = Objects.requireNonNull(vector);
+            this.element = Objects.requireNonNull(element);
+            this.index = Objects.requireNonNull(index);
+        }
+
+        public Operand.Local dest() { return dest; }
+        public Operand vector() { return vector; }
+        public Operand element() { return element; }
+        public Operand index() { return index; }
+
+        @Override public Operand.Local def() { return dest; }
+        @Override public List<Operand> uses() { return List.of(vector, element, index); }
+        @Override public void replaceUses(Function<Operand, Operand> mapper) {
+            vector = Objects.requireNonNull(mapper.apply(vector));
+            element = Objects.requireNonNull(mapper.apply(element));
+            index = Objects.requireNonNull(mapper.apply(index));
+        }
+        @Override public Inst copyWith(Operand.Local newDef, Function<Operand, Operand> opMap, Function<String, String> lblMap) {
+            return new InsertElement(newDef, opMap.apply(vector), opMap.apply(element), opMap.apply(index));
+        }
+        @Override public String render() {
+            return dest.llvm() + " = insertelement " + vector.typed() + ", "
+                    + element.typed() + ", " + index.typed();
+        }
+    }
+
+    public static final class ExtractElement extends Inst {
+        private final Operand.Local dest;
+        private Operand vector;
+        private Operand index;
+
+        public ExtractElement(Operand.Local dest, Operand vector, Operand index) {
+            this.dest = Objects.requireNonNull(dest);
+            this.vector = Objects.requireNonNull(vector);
+            this.index = Objects.requireNonNull(index);
+        }
+
+        public Operand.Local dest() { return dest; }
+        public Operand vector() { return vector; }
+        public Operand index() { return index; }
+
+        @Override public Operand.Local def() { return dest; }
+        @Override public List<Operand> uses() { return List.of(vector, index); }
+        @Override public void replaceUses(Function<Operand, Operand> mapper) {
+            vector = Objects.requireNonNull(mapper.apply(vector));
+            index = Objects.requireNonNull(mapper.apply(index));
+        }
+        @Override public Inst copyWith(Operand.Local newDef, Function<Operand, Operand> opMap, Function<String, String> lblMap) {
+            return new ExtractElement(newDef, opMap.apply(vector), opMap.apply(index));
+        }
+        @Override public String render() {
+            return dest.llvm() + " = extractelement " + vector.typed() + ", " + index.typed();
+        }
+    }
+
+    public static final class ShuffleVector extends Inst {
+        private final Operand.Local dest;
+        private Operand first;
+        private Operand second;
+        private Operand mask;
+
+        public ShuffleVector(Operand.Local dest, Operand first, Operand second, Operand mask) {
+            this.dest = Objects.requireNonNull(dest);
+            this.first = Objects.requireNonNull(first);
+            this.second = Objects.requireNonNull(second);
+            this.mask = Objects.requireNonNull(mask);
+        }
+
+        public Operand.Local dest() { return dest; }
+        public Operand first() { return first; }
+        public Operand second() { return second; }
+        public Operand mask() { return mask; }
+
+        @Override public Operand.Local def() { return dest; }
+        @Override public List<Operand> uses() { return List.of(first, second, mask); }
+        @Override public void replaceUses(Function<Operand, Operand> mapper) {
+            first = Objects.requireNonNull(mapper.apply(first));
+            second = Objects.requireNonNull(mapper.apply(second));
+            mask = Objects.requireNonNull(mapper.apply(mask));
+        }
+        @Override public Inst copyWith(Operand.Local newDef, Function<Operand, Operand> opMap, Function<String, String> lblMap) {
+            return new ShuffleVector(newDef, opMap.apply(first), opMap.apply(second), opMap.apply(mask));
+        }
+        @Override public String render() {
+            return dest.llvm() + " = shufflevector " + first.typed() + ", "
+                    + second.typed() + ", " + mask.typed();
         }
     }
 

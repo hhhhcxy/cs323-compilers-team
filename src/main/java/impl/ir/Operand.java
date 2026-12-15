@@ -3,7 +3,7 @@ package impl.ir;
 import java.util.Objects;
 
 public sealed interface Operand permits Operand.Local, Operand.Global, Operand.IntConst,
-        Operand.ZeroInit, Operand.Undef {
+        Operand.ZeroInit, Operand.Undef, Operand.ConstVector {
 
     IrType type();
     String llvm();
@@ -89,6 +89,28 @@ public sealed interface Operand permits Operand.Local, Operand.Global, Operand.I
     record Undef(IrType type) implements Operand {
         public Undef { Objects.requireNonNull(type, "type"); }
         @Override public String llvm() { return "undef"; }
+        @Override public String toString() { return typed(); }
+    }
+
+    record ConstVector(IrType.Vector type, java.util.List<IntConst> elements) implements Operand {
+        public ConstVector {
+            Objects.requireNonNull(type, "type");
+            Objects.requireNonNull(elements, "elements");
+            elements = java.util.List.copyOf(elements);
+            if (elements.size() != type.lanes()) {
+                throw new IllegalArgumentException("ConstVector lane mismatch: " + elements.size() + " vs " + type.lanes());
+            }
+            for (IntConst el : elements) {
+                if (!el.type().equals(type.element())) {
+                    throw new IllegalArgumentException("ConstVector element type mismatch: " + el.type() + " vs " + type.element());
+                }
+            }
+        }
+        @Override public String llvm() {
+            java.util.StringJoiner sj = new java.util.StringJoiner(", ", "<", ">");
+            for (IntConst el : elements) sj.add(el.typed());
+            return sj.toString();
+        }
         @Override public String toString() { return typed(); }
     }
 }

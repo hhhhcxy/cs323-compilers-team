@@ -35,6 +35,86 @@ final class NaturalLoops {
     // Keep only the backedges, not a copy of every enclosing loop's blocks.
     private record Loop(BasicBlock head, List<String> latches, int size) {}
 
+    record UnitCounter(Inst.Phi iv, Operand start, Operand bound, Inst.Binary next,
+                       Inst.ICmp test, Inst.CmpPred predicate) {}
+
+    static UnitCounter unitCounter(BasicBlock head, BasicBlock pre, BasicBlock latch,
+                                   Map<Operand, Inst> defs) {
+        if (!(latch.terminator() instanceof Inst.Branch br) || !br.trueLabel().equals(head.label())
+                || !(defs.get(br.condition()) instanceof Inst.ICmp cmp)) return null;
+        for (Inst.Phi phi : head.phis()) {
+            Operand start = phi.valueFrom(pre.label()), back = phi.valueFrom(latch.label());
+            if (phi.def().type() != IrType.I32.INSTANCE || start == null || defs.containsKey(start)
+                    || start instanceof Operand.Undef || !(defs.get(back) instanceof Inst.Binary next)
+                    || next.op() != Inst.BinOp.ADD) continue;
+            if (!(next.left().equals(phi.def()) && next.right().equals(Operand.i32(1))
+                    || next.right().equals(phi.def()) && next.left().equals(Operand.i32(1)))) continue;
+            boolean left = cmp.left().equals(back);
+            if (!left && !cmp.right().equals(back)) continue;
+            Operand bound = left ? cmp.right() : cmp.left();
+            Inst.CmpPred pred = left ? cmp.pred() : cmp.pred().swapOperands();
+            if (!defs.containsKey(bound) && !(bound instanceof Operand.Undef)
+                    && (pred == Inst.CmpPred.SLT || pred == Inst.CmpPred.SLE || pred == Inst.CmpPred.NE))
+                return new UnitCounter(phi, start, bound, next, cmp, pred);
+        }
+        return null;
+    }
+
+    static Map<Operand, Inst> definitions(Iterable<BasicBlock> region) {
+        Map<Operand, Inst> defs = new HashMap<>();
+        for (BasicBlock block : region)
+            for (Inst inst : block.instructions())
+                if (inst.def() != null) defs.put(inst.def(), inst);
+        return defs;
+    }
+
+    // Normalize a signed min/max select to a comparison of the accumulator
+    // against the other operand, with the accumulator on the true arm.
+    static Inst.CmpPred minMax(Inst.Select select, Operand acc, Map<Operand, Inst> defs) {
+        boolean first = acc.equals(select.trueValue());
+        if (first == acc.equals(select.falseValue())
+                || !(defs.get(select.condition()) instanceof Inst.ICmp cmp)) return null;
+        Operand term = first ? select.falseValue() : select.trueValue();
+        Inst.CmpPred pred;
+        if (cmp.left().equals(acc) && cmp.right().equals(term)) pred = cmp.pred();
+        else if (cmp.right().equals(acc) && cmp.left().equals(term)) pred = cmp.pred().swapOperands();
+        else return null;
+        if (!first) pred = pred.negate();
+        return switch (pred) {
+            case SLT, SLE -> Inst.CmpPred.SLT;
+            case SGT, SGE -> Inst.CmpPred.SGT;
+            default -> null;
+        };
+    }
+
+    static boolean distinctMemoryRoots(Licm licm, Map<Operand, Inst.Gep> geps, Operand a, Operand b) {
+        while (geps.containsKey(a)) a = geps.get(a).basePtr();
+        while (geps.containsKey(b)) b = geps.get(b).basePtr();
+        return !licm.mayAliasAddresses(a, IrType.I32.INSTANCE, b, IrType.I32.INSTANCE);
+    }
+
+    static Map<Operand, Inst.Gep> geps(IrFunction fn) {
+        Map<Operand, Inst.Gep> geps = new HashMap<>();
+        for (BasicBlock block : fn.blocks())
+            for (Inst inst : block.instructions())
+                if (inst instanceof Inst.Gep gep) geps.put(gep.def(), gep);
+        return geps;
+    }
+
+    static boolean isI32Element(Inst.Gep gep, Map<String, IrModule.StructDef> structs) {
+        IrType type = gep.baseType();
+        for (int i = 1; i < gep.indices().size(); i++) {
+            if (type instanceof IrType.Array array) type = array.element();
+            else if (type instanceof IrType.Struct struct
+                    && gep.indices().get(i) instanceof Operand.IntConst field) {
+                var def = structs.get(struct.name());
+                if (def == null || field.value() < 0 || field.value() >= def.fields().size()) return false;
+                type = def.fields().get(field.asI32());
+            } else return false;
+        }
+        return type == IrType.I32.INSTANCE;
+    }
+
     private Set<String> members(BasicBlock head, List<String> latches) {
         Set<String> result = new HashSet<>();
         result.add(head.label());
@@ -64,6 +144,24 @@ final class NaturalLoops {
         var dom = CfgAnalysis.computeDominators(fn);
         List<Loop> loops = discover(dom);
         if (loops.isEmpty()) return;
+        for (int count = 0; count < 2 && fn.blocks().size() < 200; count++) {
+            boolean changed = false;
+            for (Loop loop : loops) {
+                if (loop.size() < 2 || loop.size() > 8) continue;
+                List<String> entries = outside(loop);
+                if (entries.size() != 1) continue;
+                if (LoopUnswitch.tryUnswitch(fn, loop.head(), blocks.get(entries.get(0)),
+                        members(loop.head(), loop.latches()), preds, dom)) {
+                    changed = true;
+                    break;
+                }
+            }
+            if (!changed) break;
+            refreshCfg();
+            mergeLinearBlocks();
+            dom = CfgAnalysis.computeDominators(fn);
+            loops = discover(dom);
+        }
         for (Loop loop : loops) rotate(loop);
 
         if (!guarded.isEmpty()) {
@@ -72,16 +170,33 @@ final class NaturalLoops {
             loops = discover(dom);
         }
         Set<BasicBlock> processed = new HashSet<>();
-        while (optimizeLoops(structs, dom, loops, processed)) {
+        Set<BasicBlock> interchanged = new HashSet<>();
+        while (optimizeLoops(structs, dom, loops, processed, interchanged)) {
             refreshCfg();
             mergeLinearBlocks();
             dom = CfgAnalysis.computeDominators(fn);
             loops = discover(dom);
         }
+        if (!guarded.isEmpty()) {
+            refreshCfg();
+            reducePointers(discover(CfgAnalysis.computeDominators(fn)));
+        }
+    }
+
+    private void reducePointers(List<Loop> loops) {
+        for (Loop loop : loops) {
+            if (loop.size() > 8 || loop.latches().size() != 1) continue;
+            List<String> entries = outside(loop);
+            if (entries.size() != 1) continue;
+            BasicBlock pre = blocks.get(entries.get(0)), head = loop.head();
+            if (guarded.get(pre) != head) continue;
+            List<BasicBlock> region = members(head, loop.latches()).stream().sorted().map(blocks::get).toList();
+            PointerLsr.reduce(fn, pre, head, blocks.get(loop.latches().get(0)), region);
+        }
     }
 
     private boolean optimizeLoops(Map<String, IrModule.StructDef> structs, CfgAnalysis.DominatorTree dom,
-                                  List<Loop> loops, Set<BasicBlock> processed) {
+                                  List<Loop> loops, Set<BasicBlock> processed, Set<BasicBlock> interchanged) {
         int beforeSplit = fn.blocks().size();
         Map<BasicBlock, BasicBlock> entries = new HashMap<>();
         for (Loop loop : loops) {
@@ -97,6 +212,22 @@ final class NaturalLoops {
             var body = members(loop.head(), loop.latches());
             licm.hoist(body, pre, guarded.get(pre) == loop.head(), loop.latches());
         }
+        for (Loop outer : loops) {
+            BasicBlock head = outer.head(), pre = entries.get(head);
+            if (outer.size() < 4 || outer.latches().size() != 1
+                    || pre == null || guarded.get(pre) != head || interchanged.contains(head)) continue;
+            BasicBlock innerPre = null;
+            if (head.terminator() instanceof Inst.Branch br) innerPre = blocks.get(br.trueLabel());
+            if (head.terminator() instanceof Inst.Jump jump) innerPre = blocks.get(jump.targetLabel());
+            if (innerPre == null) continue;
+            BasicBlock inner = guarded.get(innerPre);
+            if (inner == null || entries.get(inner) != innerPre) continue;
+            if (LoopInterchange.tryInterchange(fn, pre, head, blocks.get(outer.latches().get(0)),
+                    innerPre, inner, members(head, outer.latches()), blocks, preds, guarded, licm, structs)) {
+                interchanged.add(head);
+                return true;
+            }
+        }
         boolean collapsed = false;
         for (Loop loop : loops) {
             BasicBlock head = loop.head(), pre = entries.get(head);
@@ -108,7 +239,15 @@ final class NaturalLoops {
                 br = (Inst.Branch) head.terminator();
             }
             int before = fn.blocks().size();
-            collapsed |= Unroll.tryExpand(fn, pre, head, blocks.get(br.falseLabel()), br);
+            BasicBlock exit = blocks.get(br.falseLabel());
+            if (LoopVectorize.tryVectorize(fn, pre, head, exit, licm, structs)) collapsed = true;
+            else if (ModularLoopOpt.tryExpand(fn, pre, head, exit)) collapsed = true;
+            else {
+                // Complete unrolling still wins for small constant loops. Keep
+                // strided address candidates intact for the final pointer pass.
+                boolean preferLsr = guarded.get(pre) == head && PointerLsr.hasCandidate(pre, head);
+                collapsed |= Unroll.tryExpand(fn, pre, head, exit, br, preferLsr);
+            }
             processed.add(head);
             if (fn.blocks().size() > before) {
                 processed.addAll(fn.blocks().subList(before, fn.blocks().size()));

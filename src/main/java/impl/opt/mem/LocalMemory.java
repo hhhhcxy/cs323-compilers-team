@@ -2,6 +2,7 @@ package impl.opt.mem;
 
 import impl.ir.BasicBlock;
 import impl.ir.CfgAnalysis;
+import impl.ir.CfgAnalysis.DominatorTree;
 import impl.ir.Inst;
 import impl.ir.IrFunction;
 import impl.ir.IrModule;
@@ -16,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Predicate;
 
 final class LocalMemory {
     private record IndexExpr(IrType type, Operand base, long offset) {}
@@ -35,6 +37,10 @@ final class LocalMemory {
         }
     }
 
+    private record Undo(Location location, Operand previous) {}
+    private record Frame(String label, int checkpoint) {}
+    private record Writes(List<Location> stores, List<CallAccess> calls, boolean unknown) {}
+
     private final Set<Operand> locals = new HashSet<>();
     private final Set<Operand> escapedLocals = new HashSet<>();
     private final Set<Operand> arguments = new HashSet<>();
@@ -44,8 +50,9 @@ final class LocalMemory {
     private final Map<String, IrModule.StructDef> structs;
     private final Replacements replacements = new Replacements();
 
-    // 两张表均以 Location 完全相等作为 MustAlias，且只在一个基本块内有效。
+    // Available values flow down the dominator tree. Pending stores are block-local.
     private final Map<Location, Operand> available = new HashMap<>();
+    private final List<Undo> undo = new ArrayList<>();
     private final Map<Location, Inst.Store> pending = new HashMap<>();
     private final Set<Inst> dead = new HashSet<>();
 
@@ -80,12 +87,96 @@ final class LocalMemory {
     static void run(IrFunction fn, Map<String, CallEffects> effects,
                     Map<String, IrModule.StructDef> structs) {
         LocalMemory pass = new LocalMemory(fn, effects, structs);
-        for (BasicBlock block : CfgAnalysis.reversePostOrder(fn)) pass.scan(block);
+        if (fn.blocks().isEmpty()) return;
+        pass.scanDominators(fn);
         pass.replacements.apply(fn);
     }
 
+    private void scanDominators(IrFunction fn) {
+        DominatorTree dom = CfgAnalysis.computeDominators(fn);
+        var preds = CfgAnalysis.predecessors(fn);
+        var blocks = fn.blockMap();
+        Map<String, Writes> writes = new HashMap<>();
+        for (BasicBlock block : dom.rpo()) {
+            Writes summary = summarizeWrites(block);
+            if (summary.unknown() || !summary.stores().isEmpty() || !summary.calls().isEmpty()) {
+                writes.put(block.label(), summary);
+            }
+        }
+
+        var stack = new ArrayDeque<Frame>();
+        stack.push(new Frame(fn.entryBlock().label(), -1));
+        while (!stack.isEmpty()) {
+            Frame frame = stack.pop();
+            if (frame.checkpoint() >= 0) {
+                restore(frame.checkpoint());
+                continue;
+            }
+            String label = frame.label();
+            stack.push(new Frame(label, undo.size()));
+            filterIncoming(label, dom, preds, writes);
+            scan(blocks.get(label));
+            var children = dom.children(label);
+            for (int i = children.size() - 1; i >= 0; i--) stack.push(new Frame(children.get(i), -1));
+        }
+    }
+
+    private Writes summarizeWrites(BasicBlock block) {
+        List<Location> stores = new ArrayList<>();
+        List<CallAccess> calls = new ArrayList<>();
+        for (Inst inst : block.instructions()) {
+            if (inst instanceof Inst.Store store) {
+                Location loc = location(store.address(), store.value().type());
+                if (loc == null) return new Writes(List.of(), List.of(), true);
+                stores.add(loc);
+            } else if (inst instanceof Inst.Call call && !MemoryOptPass.RUNTIME.contains(call.callee())) {
+                CallAccess access = callAccess(call);
+                if (access.unknown()) return new Writes(List.of(), List.of(), true);
+                if (access.writesMemory()) calls.add(access);
+            }
+        }
+        return new Writes(stores, calls, false);
+    }
+
+    private void filterIncoming(String label, DominatorTree dom, Map<String, List<String>> preds,
+                                Map<String, Writes> writes) {
+        String parent = dom.idom(label);
+        if (parent == null || available.isEmpty()) return;
+        List<String> incoming = preds.get(label);
+        if (incoming.size() == 1 && incoming.get(0).equals(parent)) return;
+        if (incoming.size() < 2) {
+            invalidateAvailable(loc -> true);
+            return;
+        }
+
+        // Walk backward to the parent's exit. A backedge can bring us through the
+        // destination itself, whose writes then count against entry availability.
+        var work = new ArrayDeque<>(incoming);
+        Set<String> seen = new HashSet<>();
+        while (!work.isEmpty() && !available.isEmpty()) {
+            String between = work.removeFirst();
+            if (between.equals(parent) || !dom.dominates(parent, between) || !seen.add(between)) continue;
+            Writes summary = writes.get(between);
+            if (summary != null) {
+                invalidateAvailable(loc -> mayWrite(summary, loc));
+            }
+            work.addAll(preds.get(between));
+        }
+    }
+
+    private boolean mayWrite(Writes writes, Location loc) {
+        if (writes.unknown()) return true;
+        for (Location store : writes.stores()) {
+            if (!disjoint(store, loc)) return true;
+        }
+        for (CallAccess call : writes.calls()) {
+            if (mayWrite(call, loc)) return true;
+        }
+        return false;
+    }
+
     private void scan(BasicBlock block) {
-        clear();
+        pending.clear();
         dead.clear();
         for (Inst inst : block.instructions()) {
             inst.replaceUses(replacements::resolve);
@@ -128,26 +219,46 @@ final class LocalMemory {
 
     private void invalidateCall(Inst.Call call) {
         if (MemoryOptPass.RUNTIME.contains(call.callee())) return;
-        if (call.callee().equals("@memset") && !call.args().isEmpty()) {
-            Operand root = MemoryOptPass.pointerRoot(call.args().get(0), geps);
-            if (locals.contains(root)) {
-                available.keySet().removeIf(loc -> loc.root().equals(root));
-                pending.keySet().removeIf(loc -> loc.root().equals(root));
-                return;
-            }
-        }
-        CallEffects effect = effects.get(call.callee());
-        if (effect == null || effect.unknownExternal()) {
+        CallAccess access = callAccess(call);
+        if (access.unknown()) {
             clear();
             return;
         }
-        PassedPointers passed = effect.readsPtrParam() || effect.writesPtrParam()
+        if (access.writesMemory()) invalidateAvailable(loc -> mayWrite(access, loc));
+        if (access.localMemset() != null) {
+            pending.keySet().removeIf(loc -> loc.root().equals(access.localMemset()));
+        } else {
+            pending.keySet().removeIf(loc -> touches(loc.root(), access.effect().writtenGlobals())
+                    || touches(loc.root(), access.effect().readGlobals())
+                    || (access.passed() != null && aliasesPassed(loc.root(), access.passed())));
+        }
+    }
+
+    private record CallAccess(CallEffects effect, PassedPointers passed, Operand localMemset) {
+        boolean unknown() {
+            return localMemset == null && (effect == null || effect.unknownExternal());
+        }
+
+        boolean writesMemory() {
+            return localMemset != null || effect.writesPtrParam() || !effect.writtenGlobals().isEmpty();
+        }
+    }
+
+    private CallAccess callAccess(Inst.Call call) {
+        if (call.callee().equals("@memset") && !call.args().isEmpty()) {
+            Operand root = MemoryOptPass.pointerRoot(call.args().get(0), geps);
+            if (locals.contains(root)) return new CallAccess(null, null, root);
+        }
+        CallEffects effect = effects.get(call.callee());
+        PassedPointers passed = effect != null && (effect.readsPtrParam() || effect.writesPtrParam())
                 ? passedPointers(call) : null;
-        available.keySet().removeIf(loc -> touches(loc.root(), effect.writtenGlobals())
-                || (effect.writesPtrParam() && aliasesPassed(loc.root(), passed)));
-        pending.keySet().removeIf(loc -> touches(loc.root(), effect.writtenGlobals())
-                || touches(loc.root(), effect.readGlobals())
-                || (passed != null && aliasesPassed(loc.root(), passed)));
+        return new CallAccess(effect, passed, null);
+    }
+
+    private boolean mayWrite(CallAccess call, Location loc) {
+        if (call.localMemset() != null) return loc.root().equals(call.localMemset());
+        return touches(loc.root(), call.effect().writtenGlobals())
+                || (call.effect().writesPtrParam() && aliasesPassed(loc.root(), call.passed()));
     }
 
     private record PassedPointers(Set<Operand> roots, boolean hasGlobal,
@@ -180,8 +291,31 @@ final class LocalMemory {
     }
 
     private void clear() {
-        available.clear();
+        invalidateAvailable(loc -> true);
         pending.clear();
+    }
+
+    private void invalidateAvailable(Predicate<Location> test) {
+        var entries = available.entrySet().iterator();
+        while (entries.hasNext()) {
+            var entry = entries.next();
+            if (test.test(entry.getKey())) {
+                undo.add(new Undo(entry.getKey(), entry.getValue()));
+                entries.remove();
+            }
+        }
+    }
+
+    private void remember(Location loc, Operand value) {
+        undo.add(new Undo(loc, available.put(loc, value)));
+    }
+
+    private void restore(int checkpoint) {
+        while (undo.size() > checkpoint) {
+            Undo change = undo.remove(undo.size() - 1);
+            if (change.previous() == null) available.remove(change.location());
+            else available.put(change.location(), change.previous());
+        }
     }
 
     private void read(Inst.Load load) {
@@ -190,8 +324,10 @@ final class LocalMemory {
             pending.clear();
             return;
         }
-        Operand value = available.putIfAbsent(loc, load.dest());
-        if (value != null) {
+        Operand value = available.get(loc);
+        if (value == null) {
+            remember(loc, load.dest());
+        } else {
             replacements.put(load.dest(), value);
             dead.add(load);
         }
@@ -205,8 +341,8 @@ final class LocalMemory {
             clear();
             return;
         }
-        available.keySet().removeIf(old -> !disjoint(old, loc));
-        available.put(loc, store.value());
+        invalidateAvailable(old -> !disjoint(old, loc));
+        if (!(store.value() instanceof Operand.Undef)) remember(loc, store.value());
         // 只有确切覆盖才删旧写入，块结束或调用时丢弃记录但保留指令。
         Inst.Store previous = pending.put(loc, store);
         if (previous != null) dead.add(previous);
@@ -298,7 +434,7 @@ final class LocalMemory {
         if (index > 0 && parent instanceof IrType.Struct) return confined;
 
         // LLVM scales sequential indices and wraps the byte offset at pointer width.
-        long stride = byteSize(leftType, false);
+        long stride = allocationSize(leftType, false);
         if (stride == 0) return false;
         long width = stride;
         if (!confined) {
@@ -351,8 +487,12 @@ final class LocalMemory {
         if (type instanceof IrType.I32) return 4;
         if (!wordLayout && type instanceof IrType.I1) return 1;
         if (!wordLayout && type instanceof IrType.I64) return 8;
+        if (type instanceof IrType.Vector vec) {
+            long element = byteSize(vec.element(), wordLayout);
+            return vec.lanes() > 0 && element <= Long.MAX_VALUE / vec.lanes() ? element * vec.lanes() : 0;
+        }
         if (type instanceof IrType.Array array) {
-            long element = byteSize(array.element(), wordLayout);
+            long element = allocationSize(array.element(), wordLayout);
             return array.length() > 0 && element <= Long.MAX_VALUE / array.length()
                     ? element * array.length() : 0;
         }
@@ -361,13 +501,18 @@ final class LocalMemory {
             if (def == null) return 0;
             long size = 0;
             for (IrType field : def.fields()) {
-                long fieldSize = byteSize(field, true);
+                long fieldSize = allocationSize(field, true);
                 if (fieldSize == 0 || fieldSize > Long.MAX_VALUE - size) return 0;
                 size += fieldSize;
             }
             return size;
         }
         return 0;
+    }
+
+    private long allocationSize(IrType type, boolean wordLayout) {
+        // Vector access widths do not establish allocation strides or struct padding.
+        return type instanceof IrType.Vector ? 0 : byteSize(type, wordLayout);
     }
 
     private static boolean separated(long distance, long width) {
