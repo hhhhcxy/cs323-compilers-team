@@ -53,7 +53,7 @@ final class Sroa {
     }
 
     static void run(IrFunction fn, Map<String, StructDef> structs) {
-        if (structs.isEmpty()) return;
+
         Map<String, Long> leafCache = new HashMap<>();
         // Pre-warm in struct declaration order (bottom-up) so arbitrarily deep struct chains use O(1) stack depth.
         for (StructDef def : structs.values()) {
@@ -64,16 +64,18 @@ final class Sroa {
             int currentAllocas = countAllocas(fn);
             if (currentAllocas >= MAX_FUNCTION_ALLOCAS) return;
             var candidates = MemoryOptPass.findSlots(fn,
-                    type -> type instanceof IrType.Struct s && structs.containsKey(s.name())
+                    type -> (type instanceof IrType.Struct s && structs.containsKey(s.name())
                             && structs.get(s.name()).fields().size() <= MAX_FIELDS
+                            || type instanceof IrType.Array a && a.length() > 0 && a.length() <= MAX_FIELDS
+                               && !(a.element() instanceof IrType.Array))
                             && leafCount(type, structs, leafCache) <= MAX_TOTAL_LEAVES,
                     (gep, type) -> gep.baseType().equals(type)
-                            && validIndices(gep.indices(), structs.get(((IrType.Struct) type).name())));
+                            && validIndices(gep.indices(), parts(type, structs).size()));
             if (candidates.isEmpty()) return;
             Map<Operand, IrType> slots = new java.util.LinkedHashMap<>();
             int budget = currentAllocas;
             for (var entry : candidates.entrySet()) {
-                int added = structs.get(((IrType.Struct) entry.getValue()).name()).fields().size() - 1;
+                int added = parts(entry.getValue(), structs).size() - 1;
                 if (budget + Math.max(0, added) > MAX_FUNCTION_ALLOCAS) break;
                 budget += Math.max(0, added);
                 slots.put(entry.getKey(), entry.getValue());
@@ -83,9 +85,9 @@ final class Sroa {
             Map<Operand, List<Inst.Alloca>> fields = new HashMap<>();
             List<Inst.Alloca> allocations = new ArrayList<>();
             slots.forEach((slot, type) -> {
-                var def = structs.get(((IrType.Struct) type).name());
+                var types = parts(type, structs);
                 List<Inst.Alloca> parts = new ArrayList<>();
-                for (IrType field : def.fields()) parts.add(new Inst.Alloca(fn.freshSlot(), field));
+                for (IrType field : types) parts.add(new Inst.Alloca(fn.freshSlot(), field));
                 fields.put(slot, parts);
                 allocations.addAll(parts);
             });
@@ -115,11 +117,16 @@ final class Sroa {
         }
     }
 
-    private static boolean validIndices(List<Operand> indices, StructDef def) {
+    private static List<IrType> parts(IrType type, Map<String, StructDef> structs) {
+        if (type instanceof IrType.Array arr) return java.util.Collections.nCopies((int)arr.length(), arr.element());
+        return structs.get(((IrType.Struct) type).name()).fields();
+    }
+
+    private static boolean validIndices(List<Operand> indices, int count) {
         return indices.size() >= 2
                 && indices.get(0) instanceof Operand.IntConst zero && zero.value() == 0
                 && indices.get(1) instanceof Operand.IntConst k
-                && k.value() >= 0 && k.value() < def.fields().size();
+                && k.value() >= 0 && k.value() < count;
     }
 
     private static void project(Inst.Gep gep, Inst.Alloca field, List<Inst> out,

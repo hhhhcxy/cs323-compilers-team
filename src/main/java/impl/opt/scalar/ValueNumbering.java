@@ -159,6 +159,16 @@ final class ValueNumbering {
                     process(new Inst.Binary(s.def(), XOR, s.condition(), Operand.i1(true)));
                     return;
                 }
+            } else if (s.def().type() instanceof IrType.I32
+                    && definitions.get(s.condition()) instanceof Inst.Select both
+                    && Operand.i1(false).equals(both.falseValue())
+                    && definitions.get(both.condition()) instanceof Inst.ICmp
+                    && definitions.get(both.trueValue()) instanceof Inst.ICmp) {
+                // All three operands already exist. No new loads or speculative evaluation.
+                Local tmp = fn.freshReg(s.def().type());
+                out.add(new Inst.Select(tmp, both.trueValue(), s.trueValue(), s.falseValue()));
+                inst = new Inst.Select(s.def(), both.condition(), tmp, s.falseValue());
+                changed = true;
             } else if (Operand.i32(1).equals(s.trueValue()) && Operand.i32(0).equals(s.falseValue())) {
                 changed = true;
                 process(new Inst.Cast(s.def(), Inst.CastOp.ZEXT, s.condition()));

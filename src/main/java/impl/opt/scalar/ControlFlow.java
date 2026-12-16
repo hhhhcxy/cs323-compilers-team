@@ -34,7 +34,34 @@ final class ControlFlow {
                     && (foldCondition(head, br, true) || foldCondition(head, br, false))) {
                 changed = true;
             }
-            if (head.terminator() instanceof Inst.Branch br) changed |= convert(head, br);
+            if (head.terminator() instanceof Inst.Branch br) {
+                // Only two existing i32 locations, both just read, no intervening effects.
+                BasicBlock arm = blocks.get(br.trueLabel()), join = blocks.get(br.falseLabel());
+                if (arm != null && join != null && arm != head && join != head && arm != join
+                        && singleEntry(head, arm) && join.phis().isEmpty()
+                        && arm.instructions().size() == 3 && arm.terminator() instanceof Inst.Jump j
+                        && j.targetLabel().equals(join.label())
+                        && arm.instructions().get(0) instanceof Inst.Store a
+                        && arm.instructions().get(1) instanceof Inst.Store b
+                        && a.value().type() instanceof IrType.I32 && b.value().type() instanceof IrType.I32
+                        && writableAddress(a.address()) && writableAddress(b.address())) {
+                    Inst.Load x = priorLoad(head, a), y = priorLoad(head, b);
+                    if (x != null && y != null && x.dest().equals(b.value()) && y.dest().equals(a.value())) {
+                        Local lo = fn.freshReg(a.value().type()), hi = fn.freshReg(b.value().type());
+                        head.insertBeforeTerminator(new Inst.Select(lo, br.condition(), y.dest(), x.dest()));
+                        head.insertBeforeTerminator(new Inst.Select(hi, br.condition(), x.dest(), y.dest()));
+                        head.insertBeforeTerminator(new Inst.Store(lo, a.address()));
+                        head.insertBeforeTerminator(new Inst.Store(hi, b.address()));
+                        head.setTerminator(new Inst.Jump(join.label()));
+                        preds.get(join.label()).remove(arm.label());
+                        blocks.remove(arm.label());
+                        preds.remove(arm.label());
+                        changed = true;
+                        continue;
+                    }
+                }
+                changed |= convert(head, br);
+            }
         }
         for (BasicBlock block : fn.blocks()) {
             if (blocks.containsKey(block.label()) && block != fn.entryBlock()

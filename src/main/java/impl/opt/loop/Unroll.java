@@ -59,7 +59,9 @@ final class Unroll {
             int exactTrips = smallConstantTrips(start, bound, pred, step);
             int workInsts = body.instructions().size() - phis.size() - 1;
             boolean full = exactTrips > 0 && exactTrips * workInsts <= 140;
-            if (!full && preferPointerLsr) return false;
+            if (!full && preferPointerLsr && (weight > 16 || body.instructions().stream()
+                    .anyMatch(i -> i instanceof Inst.Store || i instanceof Inst.Call
+                            || i instanceof Inst.Binary b && b.op().mayTrap()))) return false;
             if (!full && (step < -1024 || step > 1024)) continue;
             Set<Operand> escapes = new HashSet<>();
             for (BasicBlock block : fn.blocks()) {
