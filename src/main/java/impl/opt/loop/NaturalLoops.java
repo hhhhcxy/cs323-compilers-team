@@ -170,8 +170,7 @@ final class NaturalLoops {
             loops = discover(dom);
         }
         Set<BasicBlock> processed = new HashSet<>();
-        Set<BasicBlock> interchanged = new HashSet<>();
-        while (optimizeLoops(structs, dom, loops, processed, interchanged)) {
+        while (optimizeLoops(structs, dom, loops, processed)) {
             refreshCfg();
             mergeLinearBlocks();
             dom = CfgAnalysis.computeDominators(fn);
@@ -196,7 +195,7 @@ final class NaturalLoops {
     }
 
     private boolean optimizeLoops(Map<String, IrModule.StructDef> structs, CfgAnalysis.DominatorTree dom,
-                                  List<Loop> loops, Set<BasicBlock> processed, Set<BasicBlock> interchanged) {
+                                  List<Loop> loops, Set<BasicBlock> processed) {
         int beforeSplit = fn.blocks().size();
         Map<BasicBlock, BasicBlock> entries = new HashMap<>();
         for (Loop loop : loops) {
@@ -212,22 +211,6 @@ final class NaturalLoops {
             var body = members(loop.head(), loop.latches());
             licm.hoist(body, pre, guarded.get(pre) == loop.head(), loop.latches());
         }
-        for (Loop outer : loops) {
-            BasicBlock head = outer.head(), pre = entries.get(head);
-            if (outer.size() < 4 || outer.latches().size() != 1
-                    || pre == null || guarded.get(pre) != head || interchanged.contains(head)) continue;
-            BasicBlock innerPre = null;
-            if (head.terminator() instanceof Inst.Branch br) innerPre = blocks.get(br.trueLabel());
-            if (head.terminator() instanceof Inst.Jump jump) innerPre = blocks.get(jump.targetLabel());
-            if (innerPre == null) continue;
-            BasicBlock inner = guarded.get(innerPre);
-            if (inner == null || entries.get(inner) != innerPre) continue;
-            if (LoopInterchange.tryInterchange(fn, pre, head, blocks.get(outer.latches().get(0)),
-                    innerPre, inner, members(head, outer.latches()), blocks, preds, guarded, licm, structs)) {
-                interchanged.add(head);
-                return true;
-            }
-        }
         boolean collapsed = false;
         for (Loop loop : loops) {
             BasicBlock head = loop.head(), pre = entries.get(head);
@@ -241,7 +224,6 @@ final class NaturalLoops {
             int before = fn.blocks().size();
             BasicBlock exit = blocks.get(br.falseLabel());
             if (LoopVectorize.tryVectorize(fn, pre, head, exit, licm, structs)) collapsed = true;
-            else if (ModularLoopOpt.tryExpand(fn, pre, head, exit)) collapsed = true;
             else {
                 // Complete unrolling still wins for small constant loops. Keep
                 // strided address candidates intact for the final pointer pass.
