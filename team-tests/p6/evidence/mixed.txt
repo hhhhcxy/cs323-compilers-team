@@ -1,0 +1,13 @@
+case C_ms e56bd8f_ms arrays_ms trial6_ms e56bd8f_speedup arrays_speedup trial6_speedup changed
+tribonacci 42.687 25.305 25.246 25.313 1.687 1.691 1.686 arrays,trial6
+matpow 39.904 24.959 20.372 20.085 1.599 1.959 1.987 arrays,trial6
+particle 95.319 26.725 14.742 14.496 3.567 6.466 6.575 arrays,trial6
+horner 31.752 17.708 17.794 17.933 1.793 1.784 1.771 arrays,trial6
+stockdp 10.907 10.701 8.583 8.530 1.019 1.271 1.279 arrays,trial6
+cond_zero 32.462 21.348 21.281 5.719 1.521 1.525 5.676 trial6
+cond_one 3.186 4.464 4.225 5.426 0.714 0.754 0.587 trial6
+cond_rare 5.246 5.054 5.269 5.498 1.038 0.996 0.954 trial6
+cond_sparse 35.359 21.298 21.189 5.643 1.660 1.669 6.267 trial6
+perm_small 1.039 1.450 1.421 1.410 0.717 0.732 0.737 -
+queen_small 9.245 9.144 9.118 6.650 1.011 1.014 1.390 trial6
+queen_med 48.233 48.410 48.650 35.251 0.996 0.991 1.368 trial6

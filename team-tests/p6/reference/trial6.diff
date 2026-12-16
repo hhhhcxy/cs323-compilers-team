@@ -1,0 +1,292 @@
+--- a/src/main/java/impl/Expressions.java
++++ b/src/main/java/impl/Expressions.java
+@@ -309,32 +309,15 @@
+     }
+
+     private Value emitShortCircuitChain(Splc.ExpressionContext top, boolean isAnd) {
+-        List<Splc.ExpressionContext> terms = unwindLogical(top, isAnd);
+-        String mergeLabel = g.ir.freshLabel();
+-        List<Inst.PhiIncoming> incomings = new ArrayList<>(terms.size());
+-        Operand skipped = Operand.i32(isAnd ? 0 : 1);
+-
+-        for (int i = 0; i < terms.size() - 1; i++) {
+-            Operand cond = emitConditionI1(terms.get(i));
+-            String fromBlock = g.ir.currentBlock();
+-            String nextLabel = g.ir.freshLabel();
+-            incomings.add(new Inst.PhiIncoming(skipped, fromBlock));
+-            if (isAnd) {
+-                g.ir.branch(cond, nextLabel, mergeLabel);
+-            } else {
+-                g.ir.branch(cond, mergeLabel, nextLabel);
+-            }
+-            g.ir.startBlock(nextLabel);
+-        }
+-
+-        Value last = booleanValue(emitConditionI1(terms.get(terms.size() - 1)));
+-        String lastBlock = g.ir.currentBlock();
+-        incomings.add(new Inst.PhiIncoming(last.operand(), lastBlock));
+-        g.ir.jump(mergeLabel);
+-
+-        g.ir.startBlock(mergeLabel);
+-        Operand.Local phi = g.ir.phi(IrType.I32.INSTANCE, incomings);
+-        return new Value(Type.Int.INSTANCE, phi);
++        String yes = g.ir.freshLabel(), no = g.ir.freshLabel(), join = g.ir.freshLabel();
++        emitBranch(top, yes, no);
++        g.ir.startBlock(yes);
++        g.ir.jump(join);
++        g.ir.startBlock(no);
++        g.ir.jump(join);
++        g.ir.startBlock(join);
++        return new Value(Type.Int.INSTANCE, g.ir.phi(IrType.I32.INSTANCE, List.of(
++                new Inst.PhiIncoming(Operand.i32(1), yes), new Inst.PhiIncoming(Operand.i32(0), no))));
+     }
+
+     private Value booleanValue(Operand conditionI1) {
+--- a/src/main/java/impl/opt/loop/Unroll.java
++++ b/src/main/java/impl/opt/loop/Unroll.java
+@@ -59,7 +59,9 @@
+             int exactTrips = smallConstantTrips(start, bound, pred, step);
+             int workInsts = body.instructions().size() - phis.size() - 1;
+             boolean full = exactTrips > 0 && exactTrips * workInsts <= 140;
+-            if (!full && preferPointerLsr) return false;
++            if (!full && preferPointerLsr && (weight > 16 || body.instructions().stream()
++                    .anyMatch(i -> i instanceof Inst.Store || i instanceof Inst.Call
++                            || i instanceof Inst.Binary b && b.op().mayTrap()))) return false;
+             if (!full && (step < -1024 || step > 1024)) continue;
+             Set<Operand> escapes = new HashSet<>();
+             for (BasicBlock block : fn.blocks()) {
+--- a/src/main/java/impl/opt/mem/Sroa.java
++++ b/src/main/java/impl/opt/mem/Sroa.java
+@@ -53,7 +53,7 @@
+     }
+
+     static void run(IrFunction fn, Map<String, StructDef> structs) {
+-        if (structs.isEmpty()) return;
++
+         Map<String, Long> leafCache = new HashMap<>();
+         // Pre-warm in struct declaration order (bottom-up) so arbitrarily deep struct chains use O(1) stack depth.
+         for (StructDef def : structs.values()) {
+@@ -64,16 +64,18 @@
+             int currentAllocas = countAllocas(fn);
+             if (currentAllocas >= MAX_FUNCTION_ALLOCAS) return;
+             var candidates = MemoryOptPass.findSlots(fn,
+-                    type -> type instanceof IrType.Struct s && structs.containsKey(s.name())
++                    type -> (type instanceof IrType.Struct s && structs.containsKey(s.name())
+                             && structs.get(s.name()).fields().size() <= MAX_FIELDS
++                            || type instanceof IrType.Array a && a.length() > 0 && a.length() <= MAX_FIELDS
++                               && !(a.element() instanceof IrType.Array))
+                             && leafCount(type, structs, leafCache) <= MAX_TOTAL_LEAVES,
+                     (gep, type) -> gep.baseType().equals(type)
+-                            && validIndices(gep.indices(), structs.get(((IrType.Struct) type).name())));
++                            && validIndices(gep.indices(), parts(type, structs).size()));
+             if (candidates.isEmpty()) return;
+             Map<Operand, IrType> slots = new java.util.LinkedHashMap<>();
+             int budget = currentAllocas;
+             for (var entry : candidates.entrySet()) {
+-                int added = structs.get(((IrType.Struct) entry.getValue()).name()).fields().size() - 1;
++                int added = parts(entry.getValue(), structs).size() - 1;
+                 if (budget + Math.max(0, added) > MAX_FUNCTION_ALLOCAS) break;
+                 budget += Math.max(0, added);
+                 slots.put(entry.getKey(), entry.getValue());
+@@ -83,9 +85,9 @@
+             Map<Operand, List<Inst.Alloca>> fields = new HashMap<>();
+             List<Inst.Alloca> allocations = new ArrayList<>();
+             slots.forEach((slot, type) -> {
+-                var def = structs.get(((IrType.Struct) type).name());
++                var types = parts(type, structs);
+                 List<Inst.Alloca> parts = new ArrayList<>();
+-                for (IrType field : def.fields()) parts.add(new Inst.Alloca(fn.freshSlot(), field));
++                for (IrType field : types) parts.add(new Inst.Alloca(fn.freshSlot(), field));
+                 fields.put(slot, parts);
+                 allocations.addAll(parts);
+             });
+@@ -115,11 +117,16 @@
+         }
+     }
+
+-    private static boolean validIndices(List<Operand> indices, StructDef def) {
++    private static List<IrType> parts(IrType type, Map<String, StructDef> structs) {
++        if (type instanceof IrType.Array arr) return java.util.Collections.nCopies((int)arr.length(), arr.element());
++        return structs.get(((IrType.Struct) type).name()).fields();
++    }
++
++    private static boolean validIndices(List<Operand> indices, int count) {
+         return indices.size() >= 2
+                 && indices.get(0) instanceof Operand.IntConst zero && zero.value() == 0
+                 && indices.get(1) instanceof Operand.IntConst k
+-                && k.value() >= 0 && k.value() < def.fields().size();
++                && k.value() >= 0 && k.value() < count;
+     }
+
+     private static void project(Inst.Gep gep, Inst.Alloca field, List<Inst> out,
+--- a/src/main/java/impl/opt/scalar/ControlFlow.java
++++ b/src/main/java/impl/opt/scalar/ControlFlow.java
+@@ -34,7 +34,34 @@
+                     && (foldCondition(head, br, true) || foldCondition(head, br, false))) {
+                 changed = true;
+             }
+-            if (head.terminator() instanceof Inst.Branch br) changed |= convert(head, br);
++            if (head.terminator() instanceof Inst.Branch br) {
++                // Only two existing i32 locations, both just read, no intervening effects.
++                BasicBlock arm = blocks.get(br.trueLabel()), join = blocks.get(br.falseLabel());
++                if (arm != null && join != null && arm != head && join != head && arm != join
++                        && singleEntry(head, arm) && join.phis().isEmpty()
++                        && arm.instructions().size() == 3 && arm.terminator() instanceof Inst.Jump j
++                        && j.targetLabel().equals(join.label())
++                        && arm.instructions().get(0) instanceof Inst.Store a
++                        && arm.instructions().get(1) instanceof Inst.Store b
++                        && a.value().type() instanceof IrType.I32 && b.value().type() instanceof IrType.I32
++                        && writableAddress(a.address()) && writableAddress(b.address())) {
++                    Inst.Load x = priorLoad(head, a), y = priorLoad(head, b);
++                    if (x != null && y != null && x.dest().equals(b.value()) && y.dest().equals(a.value())) {
++                        Local lo = fn.freshReg(a.value().type()), hi = fn.freshReg(b.value().type());
++                        head.insertBeforeTerminator(new Inst.Select(lo, br.condition(), y.dest(), x.dest()));
++                        head.insertBeforeTerminator(new Inst.Select(hi, br.condition(), x.dest(), y.dest()));
++                        head.insertBeforeTerminator(new Inst.Store(lo, a.address()));
++                        head.insertBeforeTerminator(new Inst.Store(hi, b.address()));
++                        head.setTerminator(new Inst.Jump(join.label()));
++                        preds.get(join.label()).remove(arm.label());
++                        blocks.remove(arm.label());
++                        preds.remove(arm.label());
++                        changed = true;
++                        continue;
++                    }
++                }
++                changed |= convert(head, br);
++            }
+         }
+         for (BasicBlock block : fn.blocks()) {
+             if (blocks.containsKey(block.label()) && block != fn.entryBlock()
+@@ -143,6 +170,32 @@
+                 && arm.phis().isEmpty();
+     }
+
++    private record Pair(Inst.ICmp a, Inst.ICmp b, Inst.Gep gep) {}
++
++    private static Pair pair(BasicBlock head, BasicBlock next, Inst.Branch br, Inst.Branch second, boolean and) {
++        var code = next.instructions();
++        int end = head.instructions().size()-2;
++        if (end < 0 || code.size()<4 || code.size()>8
++                || !(head.instructions().get(end) instanceof Inst.ICmp a)
++                || !a.def().equals(br.condition())
++                || !(code.get(code.size()-2) instanceof Inst.ICmp b)
++                || !b.def().equals(second.condition())
++                || a.pred() != (and ? Inst.CmpPred.EQ : Inst.CmpPred.NE) || b.pred()!=a.pred()
++                || !Operand.i32(0).equals(a.right()) || !Operand.i32(0).equals(b.right())
++                || !(code.get(code.size()-3) instanceof Inst.Load l) || !l.dest().equals(b.left())
++                || !(code.get(code.size()-4) instanceof Inst.Gep gep) || !gep.def().equals(l.address())
++                || !(gep.basePtr() instanceof Operand.Global)
++                || !(gep.baseType() instanceof IrType.Array arr) || arr.length()<=0
++                || !(arr.element() instanceof IrType.I32) || l.align()>4
++                || gep.indices().size()!=2 || !Operand.i32(0).equals(gep.indices().get(0))
++                || !(gep.indices().get(1).type() instanceof IrType.I32)) return null;
++        for (int k=0; k<code.size()-4; k++) {
++            if (!(code.get(k) instanceof Inst.Binary x) ||
++                    !(x.op()==Inst.BinOp.ADD || x.op()==Inst.BinOp.SUB || x.op()==Inst.BinOp.MUL)) return null;
++        }
++        return new Pair(a,b,gep);
++    }
++
+     private boolean foldCondition(BasicBlock head, Inst.Branch br, boolean and) {
+         if (br.trueLabel().equals(br.falseLabel())) return false;
+         String sharedLabel = and ? br.falseLabel() : br.trueLabel();
+@@ -150,8 +203,9 @@
+         if (!singleEntry(head, next) || !(next.terminator() instanceof Inst.Branch second)) return false;
+         String otherLabel = and ? second.trueLabel() : second.falseLabel();
+         if (!(and ? second.falseLabel() : second.trueLabel()).equals(sharedLabel)
+-                || otherLabel.equals(next.label())
+-                || !withinBudget(next.instructions(), next.instructions().size() - 1, 8)) return false;
++                || otherLabel.equals(next.label())) return false;
++        Pair pair = pair(head,next,br,second,and);
++        if (pair==null && !withinBudget(next.instructions(), next.instructions().size() - 1, 8)) return false;
+
+         BasicBlock shared = blocks.get(sharedLabel), other = blocks.get(otherLabel);
+         if (shared == null || other == null) return false;
+@@ -164,6 +218,14 @@
+         var otherPreds = preds.get(otherLabel);
+         if (other != shared && !otherPhis.isEmpty() && otherPreds.contains(head.label())) return false;
+
++        if (pair!=null) {
++            var gep = pair.gep();
++            var idx = gep.indices().get(1);
++            Local safe = fn.freshReg(IrType.I32.INSTANCE);
++            next.instructions().add(next.instructions().indexOf(gep),new Inst.Select(safe,br.condition(),
++                    and ? idx : Operand.i32(0), and ? Operand.i32(0) : idx));
++            gep.indices().set(1,safe);
++        }
+         hoist(head, next);
+         for (Inst.Phi phi : sharedPhis) phi.removePredecessor(next.label());
+         preds.get(sharedLabel).remove(next.label());
+@@ -171,7 +233,11 @@
+             head.setTerminator(new Inst.Jump(sharedLabel));
+         } else {
+             Local condition = fn.freshReg(IrType.I1.INSTANCE);
+-            head.insertBeforeTerminator(new Inst.Select(condition, br.condition(),
++            if (pair!=null) {
++                Local combined = fn.freshReg(IrType.I32.INSTANCE);
++                head.insertBeforeTerminator(new Inst.Binary(combined, Inst.BinOp.OR, pair.a().left(),pair.b().left()));
++                head.insertBeforeTerminator(new Inst.ICmp(condition,pair.a().pred(),combined,Operand.i32(0)));
++            } else head.insertBeforeTerminator(new Inst.Select(condition, br.condition(),
+                     and ? second.condition() : Operand.i1(true),
+                     and ? Operand.i1(false) : second.condition()));
+             for (Inst.Phi phi : otherPhis) phi.renamePredecessor(next.label(), head.label());
+--- a/src/main/java/impl/opt/scalar/RegPressureSchedule.java
++++ b/src/main/java/impl/opt/scalar/RegPressureSchedule.java
+@@ -20,6 +20,38 @@
+     private RegPressureSchedule() {}
+
+     static void run(IrFunction fn) {
++        // Recreate cheap addresses at remote stores instead of extending pointer lifetimes.
++        Map<Operand,Inst.Gep> cheap = new HashMap<>();
++        for (BasicBlock bb : fn.blocks()) {
++            Set<Operand> loaded = new HashSet<>();
++            for (Inst i : bb.instructions()) if (i instanceof Inst.Load l) loaded.add(l.address());
++            for (Inst i : bb.instructions()) if (i instanceof Inst.Gep g && loaded.contains(g.def())
++                    && g.basePtr() instanceof Operand.Global && g.indices().size()==2
++                    && Operand.i32(0).equals(g.indices().get(0))) cheap.put(g.def(),g);
++        }
++        for (BasicBlock bb : fn.blocks()) {
++            Set<Operand> pending = new HashSet<>();
++            for (Inst i : bb.instructions()) {
++                if (i instanceof Inst.Call) break;
++                if (i instanceof Inst.Store st && cheap.containsKey(st.address())) pending.add(st.address());
++            }
++            if (pending.size() < 2) continue;
++            Set<Operand> here = new HashSet<>();
++            var it = bb.instructions().listIterator();
++            while (it.hasNext()) {
++                Inst i=it.next();
++                if (i instanceof Inst.Gep g) here.add(g.def());
++                if (!(i instanceof Inst.Store s) || here.contains(s.address())) continue;
++                Inst.Gep g=cheap.get(s.address());
++                if (g==null || !pending.contains(s.address())) continue;
++                Local p=fn.freshReg(g.def().type());
++                it.previous();
++                it.add(new Inst.Gep(p,g.baseType(),g.basePtr(),g.indices()));
++                it.next();
++                s.setAddress(p);
++            }
++        }
++
+         List<List<Inst>> regions = new ArrayList<>();
+         Map<Local, BasicBlock> owners = new HashMap<>();
+         for (BasicBlock block : fn.blocks()) {
+--- a/src/main/java/impl/opt/scalar/ValueNumbering.java
++++ b/src/main/java/impl/opt/scalar/ValueNumbering.java
+@@ -159,6 +159,16 @@
+                     process(new Inst.Binary(s.def(), XOR, s.condition(), Operand.i1(true)));
+                     return;
+                 }
++            } else if (s.def().type() instanceof IrType.I32
++                    && definitions.get(s.condition()) instanceof Inst.Select both
++                    && Operand.i1(false).equals(both.falseValue())
++                    && definitions.get(both.condition()) instanceof Inst.ICmp
++                    && definitions.get(both.trueValue()) instanceof Inst.ICmp) {
++                // All three operands already exist. No new loads or speculative evaluation.
++                Local tmp = fn.freshReg(s.def().type());
++                out.add(new Inst.Select(tmp, both.trueValue(), s.trueValue(), s.falseValue()));
++                inst = new Inst.Select(s.def(), both.condition(), tmp, s.falseValue());
++                changed = true;
+             } else if (Operand.i32(1).equals(s.trueValue()) && Operand.i32(0).equals(s.falseValue())) {
+                 changed = true;
+                 process(new Inst.Cast(s.def(), Inst.CastOp.ZEXT, s.condition()));

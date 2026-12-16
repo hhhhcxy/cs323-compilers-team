@@ -1,0 +1,11 @@
+case C_ms e56bd8f_ms trial6_ms prefix_ms e56bd8f_speedup trial6_speedup prefix_speedup changed
+cond_one 3.198 4.179 5.538 4.125 0.765 0.577 0.775 trial6,prefix
+cond_rare 5.265 4.967 5.636 5.298 1.060 0.934 0.994 trial6,prefix
+cond_sparse 35.296 21.004 5.669 7.871 1.680 6.226 4.485 trial6,prefix
+cond_zero 33.600 21.430 5.841 7.433 1.568 5.752 4.520 trial6,prefix
+cond_branch 38.610 26.709 6.073 20.927 1.446 6.358 1.845 trial6,prefix
+cond_bool 32.958 31.052 6.131 29.525 1.061 5.376 1.116 trial6,prefix
+cond_side 39.086 29.914 22.624 22.751 1.307 1.728 1.718 trial6,prefix
+cond_unsafe 28.822 22.226 6.918 6.939 1.297 4.166 4.154 trial6,prefix
+queens 273.368 275.779 204.621 263.931 0.991 1.336 1.036 trial6,prefix
+queen_med 48.836 49.300 35.410 47.226 0.991 1.379 1.034 trial6,prefix

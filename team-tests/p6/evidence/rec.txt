@@ -1,0 +1,14 @@
+case C_ms e56bd8f_ms guard_remat_ms recur_ms recur_g_ms logical_ms e56bd8f_speedup guard_remat_speedup recur_speedup recur_g_speedup logical_speedup changed
+queens 277.563 280.833 208.594 253.559 192.623 207.766 0.988 1.331 1.095 1.441 1.336 guard_remat,recur,recur_g,logical
+perm 87.220 133.023 130.853 129.138 126.606 132.672 0.656 0.667 0.675 0.689 0.657 guard_remat,recur,recur_g,logical
+paths 70.033 69.146 61.958 62.998 61.300 61.322 1.013 1.130 1.112 1.142 1.142 guard_remat,recur,recur_g,logical
+tree 23.072 17.282 17.319 13.127 13.422 17.454 1.335 1.332 1.758 1.719 1.322 recur,recur_g
+hanoi 20.688 16.306 16.248 10.112 9.950 16.452 1.269 1.273 2.046 2.079 1.257 recur,recur_g
+merge 28.900 24.747 24.186 25.097 24.819 24.542 1.168 1.195 1.152 1.164 1.178 recur,recur_g
+qsort 31.887 28.509 28.228 29.245 29.311 29.050 1.119 1.130 1.090 1.088 1.098 recur,recur_g
+dsu 32.538 23.593 32.493 24.061 22.235 32.660 1.379 1.001 1.352 1.463 0.996 guard_remat,recur,recur_g,logical
+subset 12.779 0.811 0.733 0.733 0.790 0.800 15.747 17.422 17.422 16.176 15.974 guard_remat,recur,recur_g,logical
+cond_bool 33.265 31.835 31.187 31.306 31.437 6.216 1.045 1.067 1.063 1.058 5.352 logical
+cond_side 38.484 30.164 22.075 29.752 22.190 22.041 1.276 1.743 1.293 1.734 1.746 guard_remat,recur_g,logical
+cond_branch 37.163 26.542 6.046 25.839 6.161 5.848 1.400 6.146 1.438 6.032 6.355 guard_remat,recur_g,logical
+cond_nested 37.347 26.369 26.391 26.530 26.606 26.718 1.416 1.415 1.408 1.404 1.398 -

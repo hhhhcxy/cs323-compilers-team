@@ -1,0 +1,6 @@
+guards 120 passed
+effects 6 passed
+alias 45 passed
+nested 28 passed
+dynamic 52 passed
+queens 14 passed

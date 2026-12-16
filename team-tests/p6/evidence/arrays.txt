@@ -1,0 +1,12 @@
+case C_ms e56bd8f_ms arrays_ms joint_ms e56bd8f_speedup arrays_speedup joint_speedup changed
+state_scalar 44.757 9.739 9.751 9.776 4.596 4.590 4.578 -
+state_struct 47.425 9.681 9.865 9.600 4.899 4.807 4.940 -
+state_nested 46.000 9.739 9.803 9.865 4.723 4.693 4.663 -
+state_array 44.625 34.759 9.721 9.686 1.284 4.591 4.607 arrays,joint
+state_param 50.618 37.402 9.866 9.691 1.353 5.131 5.224 arrays,joint
+state_field 43.780 34.616 9.938 9.677 1.265 4.406 4.524 arrays,joint
+state_fieldval 103.781 38.369 9.679 9.775 2.705 10.722 10.617 arrays,joint
+state_structs 47.360 35.489 9.748 9.815 1.334 4.859 4.825 arrays,joint
+queens 271.053 273.447 275.311 200.818 0.991 0.985 1.350 joint
+ntt 55.058 13.293 13.564 13.564 4.142 4.059 4.059 -
+stencil 66.255 9.090 8.828 8.456 7.289 7.505 7.836 -

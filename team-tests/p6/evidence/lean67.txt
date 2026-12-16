@@ -1,0 +1,14 @@
+case C_ms e56bd8f_ms lean_ms e56bd8f_speedup lean_speedup changed
+dot 32.872 21.488 15.675 1.530 2.097 lean
+points 8.781 5.467 4.275 1.606 2.054 lean
+bubble 12.773 12.114 6.571 1.054 1.944 lean
+state_array 45.818 34.666 9.788 1.322 4.681 lean
+state_param 51.575 37.057 9.902 1.392 5.209 lean
+state_field 45.610 35.044 9.954 1.301 4.582 lean
+state_fieldval 104.177 38.486 9.847 2.707 10.580 lean
+state_structs 44.662 35.352 9.780 1.263 4.567 lean
+tribonacci 43.058 25.394 25.592 1.696 1.683 lean
+matpow 39.606 24.658 19.936 1.606 1.987 lean
+particle 84.075 26.793 14.757 3.138 5.697 lean
+horner 31.992 17.718 17.707 1.806 1.807 lean
+stockdp 10.756 10.504 8.522 1.024 1.262 lean

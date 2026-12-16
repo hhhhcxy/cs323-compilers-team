@@ -1,5 +1,13 @@
 # CS323 · Project 6 协作入口
 
+## 当前版本与复测
+
+当前 p6 已完成迁移与优化。参见 [优化说明](OPTIMIZATIONS.md) 和 [队内对照测试](team-tests/p6/README.md)。运行 `python3 team-tests/p6/compare.py` 可对照原版与当前工作区，追加 `--aggressive` 可独立测试归档实验版。用 `--verify` 检查输出和边界情况。测试工具不进入 OJ 包。
+
+## 历史迁移记录
+
+以下为迁移前的操作记录。当前版本请勿重复执行下方从 P5 恢复源码的命令。
+
 团队的 [P5 分支](https://github.com/hhhhcxy/cs323-compilers-team/tree/p5) 用于完成 SPL 到 LLVM IR 的翻译。本分支从课程 project6（1b545fd）建立，带有 P5 团队起始框架（26a4ee8）和标量冒烟用例。三人目前先在 p5 开发。
 
 ## 检查环境和编译链

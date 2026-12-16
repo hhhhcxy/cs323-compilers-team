@@ -1,0 +1,3 @@
+prime, root, max product 12289 11 150994944
+ntt 93 inputs passed for each executable C e56bd8f lean
+ntt_rem 93 inputs passed for each executable C e56bd8f lean

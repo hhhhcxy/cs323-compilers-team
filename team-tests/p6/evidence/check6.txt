@@ -1,0 +1,8 @@
+p5-001 10 pass
+p5-002 10 pass
+p5-005 10 pass
+public 1 pass
+team 8 pass
+dot 64 pass
+bubble 64 pass
+points 64 pass
