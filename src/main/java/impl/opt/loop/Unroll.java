@@ -56,7 +56,7 @@ final class Unroll {
                     : pred == CmpPred.SGT || pred == CmpPred.SGE;
             if (!ordered && !((step == 1 || step == -1) && pred == CmpPred.NE)) continue;
             Counter counter = new Counter(phi, start, bound, pred, step);
-            int exactTrips = constantTrips(counter);
+            int exactTrips = smallConstantTrips(start, bound, pred, step);
             int workInsts = body.instructions().size() - phis.size() - 1;
             boolean full = exactTrips > 0 && exactTrips * workInsts <= 140;
             if (!full && preferPointerLsr) return false;
@@ -111,13 +111,13 @@ final class Unroll {
         };
     }
 
-    private static int constantTrips(Counter counter) {
-        if (!(counter.start() instanceof Operand.IntConst start)
-                || !(counter.bound() instanceof Operand.IntConst bound)) return 0;
+    static int smallConstantTrips(Operand initial, Operand limit, CmpPred pred, int step) {
+        if (!(initial instanceof Operand.IntConst start) || start.type() != IrType.I32.INSTANCE
+                || !(limit instanceof Operand.IntConst bound) || bound.type() != IrType.I32.INSTANCE) return 0;
         int cur = start.asI32();
         for (int trips = 1; trips <= 16; trips++) {
-            cur += counter.step();
-            if (!evalInt(counter.predicate(), Operand.i32(cur), bound)) return trips;
+            cur += step;
+            if (!evalInt(pred, Operand.i32(cur), bound)) return trips;
         }
         return 0;
     }

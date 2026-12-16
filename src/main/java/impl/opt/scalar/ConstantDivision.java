@@ -152,6 +152,7 @@ final class ConstantDivision {
         var preds = CfgAnalysis.predecessors(fn);
         var blocks = fn.blockMap();
         Map<Local, Inst> defs = new HashMap<>();
+        var dominators = CfgAnalysis.computeDominators(fn);
         for (BasicBlock block : order) {
             for (Inst inst : block.instructions()) {
                 if (inst.def() != null) defs.put(inst.def(), inst);
@@ -166,6 +167,9 @@ final class ConstantDivision {
                     BasicBlock a = blocks.get(incoming.get(0)), b = blocks.get(incoming.get(1));
                     unitStepFloors(block, a, b, defs, ivFloors);
                     unitStepFloors(block, b, a, defs, ivFloors);
+                    boolean backA = dominators.dominates(block.label(), a.label());
+                    boolean backB = dominators.dominates(block.label(), b.label());
+                    if (backA != backB) modularFloors(block, backA ? b : a, backA ? a : b, defs, ivFloors);
                     if (a == block || b == block)
                         chunkFloors(block, a == block ? b : a, defs, ivFloors);
                 }
@@ -179,6 +183,24 @@ final class ConstantDivision {
                     if (!refined.equals(old)) ranges.put(dest, refined);
                 }
             }
+        }
+    }
+
+    private void modularFloors(BasicBlock block, BasicBlock pre, BasicBlock latch,
+                               Map<Local, Inst> defs, Map<Local, Range> floors) {
+        for (Inst.Phi phi : block.phis()) {
+            if (phi.def().type() != I32.INSTANCE || phi.incomings().size() != 2
+                    || !(defs.get(phi.valueFrom(latch.label())) instanceof Inst.Binary rem)
+                    || rem.op() != SREM || !(rem.right() instanceof IntConst modulus) || modulus.value() <= 0
+                    || !latch.instructions().contains(rem)
+                    || !(defs.get(rem.left()) instanceof Inst.Binary add) || add.op() != ADD) continue;
+            Operand term = otherOperand(add, phi.def());
+            if (term == null || term.equals(phi.def())) continue;
+            Range init = range(phi.valueFrom(pre.label())), input = range(term);
+            // The initial value is also used by the first sum, even if it exceeds the modulus.
+            long hi = Math.max(init.hi, modulus.value() - 1);
+            if (init.lo >= 0 && input.lo >= 0 && hi + input.hi <= Integer.MAX_VALUE)
+                floors.put(phi.def(), new Range(0, hi));
         }
     }
 

@@ -13,6 +13,7 @@ import impl.opt.loop.NaturalLoops.UnitCounter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -28,16 +29,20 @@ final class LoopVectorize {
 
     private record Address(Operand base, IrType type, List<Operand> prefix, int offset) {}
     private record Access(Operand pointer, Address address, boolean write) {}
+    private record InvariantRead(Operand index, int storeOffset) {}
+    private record IndexOffset(Operand base, int offset) {}
+    private record ElementPath(Operand base, IrType type, List<Operand> indices) {}
     private record Reduction(Inst.Phi phi, Inst update, BinOp operation, CmpPred minMax) {}
 
     private LoopVectorize() {}
 
     static boolean tryVectorize(IrFunction fn, BasicBlock pre, BasicBlock body, BasicBlock exit,
                                 Licm licm, Map<String, IrModule.StructDef> structs) {
-        if (body.instructions().size() > 40) return false;
+        if (body.instructions().size() > 80) return false;
         Map<Operand, Inst> defs = NaturalLoops.definitions(List.of(body));
         UnitCounter counter = NaturalLoops.unitCounter(body, pre, body, defs);
         if (counter == null) return false;
+        if (Unroll.smallConstantTrips(counter.start(), counter.bound(), counter.predicate(), 1) > 0) return false;
 
         Map<Operand, Set<Inst>> users = new HashMap<>();
         Set<Operand> escapes = new HashSet<>();
@@ -63,6 +68,7 @@ final class LoopVectorize {
 
         Map<Inst, Address> addresses = new HashMap<>();
         List<Access> accesses = new ArrayList<>();
+        var geps = NaturalLoops.geps(fn);
         for (Inst inst : body.instructions()) {
             Operand ptr;
             boolean write = inst instanceof Inst.Store;
@@ -72,13 +78,14 @@ final class LoopVectorize {
                     && (store.align() == 0 || store.align() >= 4)) ptr = store.address();
             else if (inst instanceof Inst.Load || inst instanceof Inst.Store) return false;
             else continue;
-            Address address = address(ptr, defs, counter.iv().def(), structs);
-            if (write ? address == null || address.offset() != 0
+            Address address = address(ptr, defs, geps, counter.iv().def(), structs);
+            if (write ? address == null
                     : address == null && (defs.containsKey(ptr) || ptr instanceof Operand.Undef)) return false;
             if (address != null) addresses.put(inst, address);
             accesses.add(new Access(ptr, address, write));
         }
-        if (addresses.isEmpty() || !independent(fn, licm, accesses)) return false;
+        Set<InvariantRead> invariantReads = new LinkedHashSet<>();
+        if (addresses.isEmpty() || !independent(fn, licm, accesses, geps, invariantReads)) return false;
 
         Set<Inst> scalarOnly = new HashSet<>(List.of(counter.test(), body.terminator()));
         for (Inst inst : addresses.keySet()) {
@@ -108,7 +115,7 @@ final class LoopVectorize {
             if (!supported(inst) || inst.uses().stream().anyMatch(Operand.Undef.class::isInstance)) return false;
             vectorIv |= inst.uses().contains(counter.iv().def());
         }
-        emit(fn, pre, body, exit, counter, reductions, scalarOnly, addresses, vectorIv);
+        emit(fn, pre, body, exit, counter, reductions, scalarOnly, addresses, invariantReads, vectorIv);
         return true;
     }
 
@@ -140,6 +147,8 @@ final class LoopVectorize {
                 case ADD, SUB, MUL, AND, OR, XOR -> true;
                 case SHL, LSHR, ASHR -> bin.right() instanceof Operand.IntConst amount
                         && amount.value() >= 0 && amount.value() < 32;
+                case SDIV, SREM -> bin.right() instanceof Operand.IntConst c
+                        && c.value() >= 2 && c.value() <= (1L << 30) && (c.value() & (c.value() - 1)) == 0;
                 default -> false;
             };
         }
@@ -151,12 +160,13 @@ final class LoopVectorize {
         return inst instanceof Inst.Load || inst instanceof Inst.Store;
     }
 
-    private static Address address(Operand ptr, Map<Operand, Inst> defs, Operand iv,
+    private static Address address(Operand ptr, Map<Operand, Inst> defs, Map<Operand, Inst.Gep> geps, Operand iv,
                                    Map<String, IrModule.StructDef> structs) {
         if (!(defs.get(ptr) instanceof Inst.Gep gep) || gep.indices().isEmpty()
                 || defs.containsKey(gep.basePtr()) || gep.basePtr() instanceof Operand.Undef
                 || !NaturalLoops.isI32Element(gep, structs)) return null;
-        List<Operand> indices = gep.indices();
+        ElementPath path = elementPath(gep, geps);
+        List<Operand> indices = path.indices();
         int last = indices.size() - 1;
         List<Operand> prefix = indices.subList(0, last);
         for (Operand index : prefix)
@@ -174,29 +184,139 @@ final class LoopVectorize {
                 offset = c.asI32();
             } else return null;
         }
-        return new Address(gep.basePtr(), gep.baseType(), prefix, offset);
+        return new Address(path.base(), path.type(), prefix, offset);
     }
 
-    private static boolean independent(IrFunction fn, Licm licm, List<Access> accesses) {
+    private static ElementPath elementPath(Inst.Gep gep, Map<Operand, Inst.Gep> geps) {
+        List<Operand> indices = gep.indices();
+        Operand base = gep.basePtr();
+        IrType type = gep.baseType();
+        // LICM can hoist a row GEP while leaving the column GEP in the loop.
+        while (indices.get(0) instanceof Operand.IntConst zero && zero.value() == 0) {
+            Inst.Gep parent = geps.get(base);
+            if (parent == null || parent.indices().isEmpty()) break;
+            IrType element = parent.baseType();
+            for (int d = 1; d < parent.indices().size() && element instanceof IrType.Array array; d++)
+                element = array.element();
+            if (!type.equals(element) || !(type instanceof IrType.Array)) break;
+            List<Operand> merged = new ArrayList<>(parent.indices());
+            merged.addAll(indices.subList(1, indices.size()));
+            indices = merged;
+            base = parent.basePtr();
+            type = parent.baseType();
+        }
+        return new ElementPath(base, type, indices);
+    }
+
+    private static boolean independent(IrFunction fn, Licm licm, List<Access> accesses,
+                                       Map<Operand, Inst.Gep> geps, Set<InvariantRead> invariantReads) {
         if (accesses.stream().noneMatch(Access::write)) return true;
-        var geps = NaturalLoops.geps(fn);
+        var defs = NaturalLoops.definitions(fn.blocks());
         for (int i = 0; i < accesses.size(); i++) {
             Access store = accesses.get(i);
             if (!store.write()) continue;
             for (int j = 0; j < accesses.size(); j++) {
                 if (i == j) continue;
                 Access other = accesses.get(j);
-                // LICM can prove a[i] and a[i+1] disjoint within one scalar
-                // iteration. Only disjoint roots give that proof across lanes.
+                // Check dependence across all four lanes for accesses sharing a root.
                 if (NaturalLoops.distinctMemoryRoots(licm, geps, store.pointer(), other.pointer())) continue;
-                if (!store.address().equals(other.address()) || !other.write() && i < j) return false;
+                Address a = store.address(), b = other.address();
+                if (a.equals(b) && (other.write() || j < i)) continue;
+                // Different stores on the same root invalidate the load-before-store proof.
+                if (other.write()) return false;
+                if (b == null) {
+                    Inst.Gep gep = geps.get(other.pointer());
+                    if (gep == null || gep.indices().isEmpty()) return false;
+                    ElementPath path = elementPath(gep, geps);
+                    int last = a.prefix().size();
+                    if (!a.base().equals(path.base()) || !a.type().equals(path.type())
+                            || path.indices().size() != last + 1
+                            || !a.prefix().equals(path.indices().subList(0, last))) return false;
+                    Operand column = path.indices().get(last);
+                    if (column.type() != I32 || column instanceof Operand.Undef) return false;
+                    invariantReads.add(new InvariantRead(column, a.offset()));
+                    continue;
+                }
+                if (!a.base().equals(b.base()) || !a.type().equals(b.type())
+                        || a.prefix().size() != b.prefix().size()) return false;
+                if (j < i && a.offset() == b.offset() && sameLaneOrDisjoint(a, b)) continue;
+                if (!disjointRows(a, b, defs)) return false;
             }
         }
         return true;
     }
 
+    private static boolean sameLaneOrDisjoint(Address a, Address b) {
+        int last = a.prefix().size();
+        long rowWidth = arrayStride(a.type(), last - 1);
+        // All prefix strides are multiples of the row width. Bound their sum
+        // so sign-extended i32 differences cannot wrap byte offsets into adjacent lanes.
+        if (rowWidth < 4) return false;
+        long strides = 0;
+        for (int d = 0; d < last; d++) {
+            if (a.prefix().get(d).equals(b.prefix().get(d))) continue;
+            if (a.prefix().get(d).type() != I32 || b.prefix().get(d).type() != I32) return false;
+            strides += arrayStride(a.type(), d);
+        }
+        return strides < (1L << 28);
+    }
+
+    private static boolean disjointRows(Address a, Address b, Map<Operand, Inst> defs) {
+        int dim = -1;
+        for (int d = 0; d < a.prefix().size(); d++) {
+            if (a.prefix().get(d).equals(b.prefix().get(d))) continue;
+            if (d == 0 || dim >= 0) return false;
+            dim = d;
+        }
+        if (dim < 1) return false;
+        long stride = arrayStride(a.type(), dim);
+        if (stride < 4 || stride > (1L << 28)) return false;
+        Operand row = a.prefix().get(dim), otherRow = b.prefix().get(dim);
+        if (row.type() != I32 || otherRow.type() != I32) return false;
+        IndexOffset left = indexOffset(row, defs), right = indexOffset(otherRow, defs);
+        if (!left.base().equals(right.base())) return false;
+        int delta = right.offset() - left.offset();
+        if (delta == 0 || delta < -16 || delta > 16 || Math.abs(delta) * stride > (1L << 28)) return false;
+        long columnDelta = (long) b.offset() - a.offset();
+        long regular = delta * stride + columnDelta;
+        // The affine difference is modulo 2^32. After sign extension the
+        // actual row difference can also be delta +/- 2^32.
+        long wrapped = (delta - Long.signum(delta) * (1L << 32)) * stride + columnDelta;
+        return Math.abs(regular) >= 4 && Math.abs(wrapped) >= 4;
+    }
+
+    private static long arrayStride(IrType type, int dim) {
+        if (dim < 0) return 0;
+        long stride = 1;
+        for (int d = 1; type instanceof IrType.Array array; d++) {
+            if (array.length() <= 0) return 0;
+            if (d > dim) stride = Math.min(1_000_000_001L, stride * array.length());
+            type = array.element();
+        }
+        return type == I32 ? stride : 0;
+    }
+
+    private static IndexOffset indexOffset(Operand index, Map<Operand, Inst> defs) {
+        int offset = 0;
+        while (defs.get(index) instanceof Inst.Binary bin) {
+            if (bin.right() instanceof Operand.IntConst c && (bin.op() == BinOp.ADD || bin.op() == BinOp.SUB)) {
+                offset += bin.op() == BinOp.ADD ? c.asI32() : -c.asI32();
+                index = bin.left();
+            } else if (bin.op() == BinOp.ADD && bin.left() instanceof Operand.IntConst c) {
+                offset += c.asI32();
+                index = bin.right();
+            } else break;
+        }
+        return index instanceof Operand.IntConst c ? new IndexOffset(Operand.i32(0), offset + c.asI32())
+                : new IndexOffset(index, offset);
+    }
+
     private static Operand lanes(int a, int b, int c, int d) {
         return new Operand.ConstVector(V32, List.of(Operand.i32(a), Operand.i32(b), Operand.i32(c), Operand.i32(d)));
+    }
+
+    private static Operand lanes(int value) {
+        return lanes(value, value, value, value);
     }
 
     private static Local shuffle(IrFunction fn, BasicBlock block, Operand value, Operand mask) {
@@ -215,12 +335,12 @@ final class LoopVectorize {
 
     private static void emit(IrFunction fn, BasicBlock pre, BasicBlock tail, BasicBlock exit,
                              UnitCounter counter, List<Reduction> reductions, Set<Inst> scalarOnly,
-                             Map<Inst, Address> addresses, boolean vectorIv) {
+                             Map<Inst, Address> addresses, Set<InvariantRead> invariantReads, boolean vectorIv) {
         BasicBlock vecPre = new BasicBlock(fn.freshLabel("vecPre"));
         BasicBlock vecBody = new BasicBlock(fn.freshLabel("vecBody"));
         BasicBlock vecExit = new BasicBlock(fn.freshLabel("vecExit"));
         BasicBlock done = new BasicBlock(fn.freshLabel("vecDone"));
-        Local chunks = guard(fn, pre, vecPre, tail, counter, addresses.values());
+        Local chunks = guard(fn, pre, vecPre, tail, counter, addresses.values(), invariantReads);
 
         Local count = fn.freshReg(I64), iv = fn.freshReg(I32);
         Map<Operand, Operand> values = new HashMap<>();
@@ -270,6 +390,8 @@ final class LoopVectorize {
                 Local dest = fn.freshReg(inst.def().type() == I1 ? V1 : V32);
                 if (inst instanceof Inst.Cast cast)
                     vecBody.add(new Inst.Select(dest, vector.apply(cast.source()), lanes(1, 1, 1, 1), ZERO));
+                else if (inst instanceof Inst.Binary bin && (bin.op() == BinOp.SDIV || bin.op() == BinOp.SREM))
+                    emitDivision(fn, vecBody, dest, bin, vector.apply(bin.left()));
                 else vecBody.add(inst.copyWith(dest, vector, label -> label));
                 values.put(inst.def(), dest);
             }
@@ -307,14 +429,42 @@ final class LoopVectorize {
         fn.blocks().addAll(List.of(vecPre, vecBody, vecExit, done));
     }
 
+    private static void emitDivision(IrFunction fn, BasicBlock block, Local dest, Inst.Binary bin, Operand x) {
+        int divisor = ((Operand.IntConst) bin.right()).asI32();
+        int shift = Integer.numberOfTrailingZeros(divisor);
+        Local sign = Unroll.binary(fn, block, BinOp.ASHR, x, lanes(31));
+        Local bias = Unroll.binary(fn, block, BinOp.LSHR, sign, lanes(32 - shift));
+        Local adjusted = Unroll.binary(fn, block, BinOp.ADD, x, bias);
+        if (bin.op() == BinOp.SDIV) {
+            block.add(new Inst.Binary(dest, BinOp.ASHR, adjusted, lanes(shift)));
+        } else {
+            Local multiple = Unroll.binary(fn, block, BinOp.AND, adjusted, lanes(-divisor));
+            block.add(new Inst.Binary(dest, BinOp.SUB, x, multiple));
+        }
+    }
+
     private static Local guard(IrFunction fn, BasicBlock pre, BasicBlock vecPre, BasicBlock tail,
-                               UnitCounter counter, Iterable<Address> addresses) {
+                               UnitCounter counter, Iterable<Address> addresses, Set<InvariantRead> invariantReads) {
         Local start = fn.freshReg(I64), bound = fn.freshReg(I64);
         pre.insertBeforeTerminator(new Inst.Cast(start, Inst.CastOp.SEXT, counter.start()));
         pre.insertBeforeTerminator(new Inst.Cast(bound, Inst.CastOp.SEXT, counter.bound()));
         Local trips = Unroll.binary(fn, pre, BinOp.SUB, bound, start);
         boolean inclusive = counter.predicate() == CmpPred.SLE;
         if (inclusive) trips = Unroll.binary(fn, pre, BinOp.ADD, trips, Operand.i64(1));
+        // A broadcast load stays valid until the first store to its column.
+        for (InvariantRead read : invariantReads) {
+            Local column = fn.freshReg(I64);
+            pre.insertBeforeTerminator(new Inst.Cast(column, Inst.CastOp.SEXT, read.index()));
+            Local distance = Unroll.binary(fn, pre, BinOp.SUB, column, start);
+            if (read.storeOffset() != 0)
+                distance = Unroll.binary(fn, pre, BinOp.SUB, distance, Operand.i64(read.storeOffset()));
+            Local afterStart = Unroll.compare(fn, pre, CmpPred.SGE, distance, Operand.i64(0));
+            Local beforeEnd = Unroll.compare(fn, pre, CmpPred.SLT, distance, trips);
+            Local limit = Unroll.binary(fn, pre, BinOp.AND, afterStart, beforeEnd);
+            Local safeTrips = fn.freshReg(I64);
+            pre.insertBeforeTerminator(new Inst.Select(safeTrips, limit, distance, trips));
+            trips = safeTrips;
+        }
         Local enough = Unroll.compare(fn, pre, CmpPred.SGE, trips, Operand.i64(4));
         if (inclusive) {
             Local finite = Unroll.compare(fn, pre, CmpPred.NE, counter.bound(), Operand.i32(Integer.MAX_VALUE));

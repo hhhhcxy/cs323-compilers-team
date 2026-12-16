@@ -63,6 +63,7 @@ final class LoopInterchange {
                 || !latch.instructions().contains(j.next()) || !latch.instructions().contains(j.test())
                 || latch.instructions().size() != 3
                 || !matchesGuard(head, k, NaturalLoops.definitions(fn.blocks()))) return false;
+        if (Unroll.smallConstantTrips(k.start(), k.bound(), k.predicate(), 1) > 0) return false;
         for (BasicBlock block : List.of(head, innerPre)) {
             for (Inst inst : block.instructions()) {
                 if (!(inst instanceof Inst.Phi) && !inst.isTerminator() && !Licm.pure(inst)) return false;

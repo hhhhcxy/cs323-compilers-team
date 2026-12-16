@@ -16,7 +16,7 @@ import java.util.Set;
 
 final class AutoMemoize {
     private static final IrType.Array CACHE_TYPE = new IrType.Array(65536, IrType.I32.INSTANCE);
-    private static final List<String> FIELDS = List.of("valid", "key0", "val", "key1");
+    private static final List<String> FIELDS = List.of("valid", "key0", "val", "key1", "key2");
 
     private AutoMemoize() {}
 
@@ -44,7 +44,7 @@ final class AutoMemoize {
 
     private static boolean eligible(IrFunction fn) {
         if (fn.blocks().isEmpty() || fn.name().equals("@main0") || fn.returnType() != IrType.I32.INSTANCE
-                || fn.parameters().isEmpty() || fn.parameters().size() > 2
+                || fn.parameters().isEmpty() || fn.parameters().size() > 3
                 || !fn.entryBlock().phis().isEmpty()) return false;
         for (Local param : fn.parameters()) if (param.type() != IrType.I32.INSTANCE) return false;
         Map<Operand, Inst> defs = NaturalLoops.definitions(fn.blocks());
@@ -76,11 +76,16 @@ final class AutoMemoize {
             return true;
         });
         Operand a = fn.parameters().get(0);
-        Operand b = fields == 4 ? fn.parameters().get(1) : null;
+        Operand b = fields >= 4 ? fn.parameters().get(1) : null;
+        Operand c = fields == 5 ? fn.parameters().get(2) : null;
         Operand hash = Unroll.binary(fn, entry, BinOp.MUL, a, Operand.i32(-1640531535));
         if (b != null) {
             Operand h2 = Unroll.binary(fn, entry, BinOp.MUL, b, Operand.i32(-2048144777));
             hash = Unroll.binary(fn, entry, BinOp.XOR, hash, h2);
+        }
+        if (c != null) {
+            Operand h3 = Unroll.binary(fn, entry, BinOp.MUL, c, Operand.i32(-1028477379));
+            hash = Unroll.binary(fn, entry, BinOp.XOR, hash, h3);
         }
         Operand index = Unroll.binary(fn, entry, BinOp.LSHR, hash, Operand.i32(16));
         Local[] slots = new Local[fields];
@@ -97,6 +102,10 @@ final class AutoMemoize {
             Operand key1 = Unroll.compare(fn, entry, CmpPred.EQ, load(fn, entry, slots[3]), b);
             matches = Unroll.binary(fn, entry, BinOp.AND, matches, key1);
         }
+        if (c != null) {
+            Operand key2 = Unroll.compare(fn, entry, CmpPred.EQ, load(fn, entry, slots[4]), c);
+            matches = Unroll.binary(fn, entry, BinOp.AND, matches, key2);
+        }
         entry.add(new Inst.Branch(matches, hit.label(), oldEntry.label()));
         hit.add(new Inst.Ret(load(fn, hit, slots[2])));
 
@@ -104,6 +113,7 @@ final class AutoMemoize {
             if (!(block.terminator() instanceof Inst.Ret ret)) continue;
             block.insertBeforeTerminator(new Inst.Store(a, slots[1]));
             if (b != null) block.insertBeforeTerminator(new Inst.Store(b, slots[3]));
+            if (c != null) block.insertBeforeTerminator(new Inst.Store(c, slots[4]));
             block.insertBeforeTerminator(new Inst.Store(ret.value(), slots[2]));
             block.insertBeforeTerminator(new Inst.Store(Operand.i32(1), slots[0]));
         }

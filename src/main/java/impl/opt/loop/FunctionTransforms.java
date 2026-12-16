@@ -18,8 +18,8 @@ import java.util.Map;
 import java.util.Set;
 
 final class FunctionTransforms {
-    private static final int MAX_CALLEE = 85;
-    private static final int MAX_CALLER = 900;
+    private static final int MAX_CALLEE = 130;
+    private static final int MAX_CALLER = 1200;
     private static final long MAX_CALLEE_STACK_BYTES = 1024;
     private static final long MAX_INLINED_STACK_BYTES = 8192;
 
@@ -278,7 +278,7 @@ final class FunctionTransforms {
                 size = (int) state[0];
                 stackBytes = state[1];
             }
-            boolean extended = size <= 160 && (callSiteCount.getOrDefault(fn.name(), 0) == 1 || hasStructSignature(fn));
+            boolean extended = size <= 220 && (callSiteCount.getOrDefault(fn.name(), 0) == 1 || hasStructSignature(fn));
             if (size > MAX_CALLEE && !extended || stackBytes > MAX_CALLEE_STACK_BYTES
                     || recursive.contains(fn) || fn.name().equals("@main0")) continue;
             long returns = fn.blocks().stream().filter(b -> b.terminator() instanceof Inst.Ret).count();

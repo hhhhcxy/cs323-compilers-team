@@ -15,24 +15,28 @@ final class InterprocConstProp {
 
     private static final class Arguments {
         private final IrFunction function;
-        private final Operand.IntConst[] constants;
+        private final Operand[] constants;
         private final boolean[] varying;
+        private final boolean[] seenExternal;
 
         Arguments(IrFunction function) {
             this.function = function;
-            constants = new Operand.IntConst[function.parameters().size()];
+            constants = new Operand[function.parameters().size()];
             varying = new boolean[constants.length];
+            seenExternal = new boolean[constants.length];
         }
 
         void observe(IrFunction caller, Inst.Call call) {
             for (int i = 0; i < constants.length; i++) {
                 Operand.Local param = function.parameters().get(i);
-                if (varying[i] || !param.type().isInteger()) continue;
+                if (varying[i]) continue;
                 Operand arg = call.args().get(i);
                 if (caller == function && param.equals(arg)) continue;
-                if (arg instanceof Operand.IntConst constant && param.type().equals(constant.type())
-                        && (constants[i] == null || constants[i].equals(constant))) {
-                    constants[i] = constant;
+                boolean compatible = arg instanceof Operand.IntConst && param.type().equals(arg.type())
+                        || param.type() instanceof IrType.Ptr && arg instanceof Operand.Global;
+                if (compatible && (constants[i] == null || constants[i].equals(arg))) {
+                    constants[i] = arg;
+                    seenExternal[i] |= caller != function;
                 } else {
                     varying[i] = true;
                 }
@@ -42,7 +46,7 @@ final class InterprocConstProp {
         void rewrite() {
             Map<Operand, Operand> replacements = new HashMap<>();
             for (int i = 0; i < constants.length; i++) {
-                if (!varying[i] && constants[i] != null) {
+                if (!varying[i] && seenExternal[i]) {
                     replacements.put(function.parameters().get(i), constants[i]);
                 }
             }
