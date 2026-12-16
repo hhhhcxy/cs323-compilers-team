@@ -2,7 +2,7 @@
 
 ## 当前版本与复测
 
-当前 p6 已完成迁移与优化。参见 [优化说明](OPTIMIZATIONS.md) 和 [队内对照测试](team-tests/p6/README.md)。运行 `python3 team-tests/p6/compare.py` 可对照原版与当前工作区，追加 `--aggressive` 可独立测试归档实验版。用 `--verify` 检查输出和边界情况。测试工具不进入 OJ 包。
+当前 p6 采用 Round 4 加四项精简优化，已撤下模递推并行化与循环交换。参见 [优化说明](OPTIMIZATIONS.md) 和 [队内对照测试](team-tests/p6/README.md)。运行 `python3 team-tests/p6/compare.py` 可对照原版与当前工作区，追加 `--aggressive` 可独立测试归档实验版。用 `--verify` 检查输出和边界情况。测试工具不进入 OJ 包。
 
 ## 历史迁移记录
 

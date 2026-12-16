@@ -1,0 +1,17 @@
+p5-001 10 pass
+p5-002 10 pass
+p5-005 10 pass
+public 1 pass
+team 8 pass
+dot 64 pass
+bubble 64 pass
+points 64 pass
+guards 120 passed
+effects 6 passed
+alias 45 passed
+nested 28 passed
+dynamic 52 passed
+queens 14 passed
+prime, root, max product 12289 11 150994944
+ntt 93 inputs passed for each executable C e56bd8f submission
+ntt_rem 93 inputs passed for each executable C e56bd8f submission

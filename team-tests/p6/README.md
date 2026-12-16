@@ -19,6 +19,17 @@ python3 team-tests/p6/compare.py --all --rounds 10 --cpu 2
 - 计时前先核对一次结果，再轮换顺序并正反交替。表中 `*_ms` 是进程 CPU 时间中位数，`*_speedup` 为同批 C 中位数除以对应版本中位数。`changed` 列出与 e56bd8f 的 LLVM IR 字节不同的版本。IR 相同仍可能有计时噪声，特别是小于几毫秒的用例。OJ 用均值、参考程序和机器也不同。
 - 运行目录中的 `timings.jsonl` 留有每轮数据，`results/<用例>/` 中有输入源码、参考程序、各版本 IR 和可执行文件。可以在该目录里执行 `diff -u e56bd8f.ll current.ll`。学校提交脚本只收集语法和 impl 下的 Java，测试和记录不进提交包。
 
+## 对比撤除两项循环优化的影响
+
+当前工作区版本标记为 `current`。`--removal` 额外构建撤除前的 `7b215f9`，需要本地包含该提交。使用下列命令复跑原 70 组及另加的 3 组，第二条使用公开样例的实际输入 1000000 和 7。另加的两个矩阵用例分别位于 [dot_store.spl](evidence/removal/dot_store.spl) 和 [column_acc.spl](evidence/removal/column_acc.spl)，阶数为 300。
+
+```bash
+python3 team-tests/p6/compare.py --removal --all --rounds 10 --cpu 2
+python3 team-tests/p6/compare.py --removal --rounds 10 --cpu 2 --seed 7
+```
+
+[打包实测](evidence/removal/comparison.csv) 中 lean 表示 7b215f9，submission 是从本次 ZIP 解包的 7a4481f。最后一列逐字节比较撤除前与新包的 IR。终端的 changed 列始终相对 e56bd8f。下方旧 SHA-256 清单仅适用于撤除前版本，复核时应比较对应版本的文件。
+
 ## 保留的证据
 
 精简版源码提交为 `869b0641e5ef73b3732107feaa5af5103fdf558e`。合入后重新跑完 70 组，每份当前 IR 与精简实验版逐字节相同。[SHA-256 清单](evidence/current.sha256) 可用于核对同一环境中的复现结果。在仓库根目录运行 `sha256sum` 前，先记录清单的绝对路径，然后在 `--all` 输出目录中执行 `sha256sum -c 清单绝对路径`。不同 JDK 或指令命名也可能使摘要变化，应继续比较程序输出。
@@ -31,7 +42,7 @@ python3 team-tests/p6/compare.py --all --rounds 10 --cpu 2
 |---|---|
 | [full](evidence/full.txt)、[mixed](evidence/mixed.txt) 及同名 jsonl | 58 + 12 组，种子 41，10 轮。trial6 是含激进改动的实验版。mixed 另列 arrays，仅打开小数组拆分。 |
 | [lean](evidence/lean.txt) | 精简版逐个编译并核对输出，每行列出与精简版 IR 完全一致的参考版本。不能将 trial6 的全部时间归到精简版。 |
-| [lean67](evidence/lean67.txt) 和 [原始数据](evidence/lean67.jsonl) | 单独复测 13 组改变 IR 的用例，第二输入换为 67，每组 10 轮。此处的 lean 对应本轮合入源码。 |
+| [lean67](evidence/lean67.txt) 和 [原始数据](evidence/lean67.jsonl) | 单独复测 13 组改变 IR 的用例，第二输入换为 67，每组 10 轮。此处的 lean 对应撤除前的精简版。 |
 | [正确性](evidence/checklean.txt)、[边界](evidence/edge2.txt)、[NTT](evidence/nttlean.txt) | 精简版验证。check6、edge、ntt6 对应 trial6。 |
 | [历史算法](evidence/algo.txt)、[小数组](evidence/arrays.txt) | candidate 是小数组改动前的三项实验，joint 是收窄地址重算前的中间版，两者只作历史记录。 |
 | [DFS](evidence/dfs.txt)、[分项](evidence/dfs_ab.txt)、[递归](evidence/rec.txt)、[首项分支](evidence/prefix.txt) | guard 为短路合并，remat 为地址重算，recur 为单层递归内联，logical 加入逻辑值生成调整，prefix 保留长链首个分支。属于单独批次，不宜跨批次比较小差值。 |

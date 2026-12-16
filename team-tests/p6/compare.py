@@ -10,6 +10,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 BASE = 'e56bd8f8d36104912a8ced431af934e200434914'
+LEAN = '7b215f9609b1a3c5b6cc0b7e884719df956b9758'
 SMOKE = 'dot points bubble state_field matpow queens cond_branch stencil'.split()
 sys.dont_write_bytecode = True
 
@@ -18,10 +19,10 @@ def run(*args, **kw):
     subprocess.run(args, check=True, **kw)
 
 
-def snapshot(dest):
+def snapshot(dest, rev):
     dest.mkdir()
     with tempfile.TemporaryFile() as archive:
-        run('git', '-C', REPO, 'archive', BASE, 'src', 'Makefile', 'runtime',
+        run('git', '-C', REPO, 'archive', rev, 'src', 'Makefile', 'runtime',
             'Splc.g4', 'SplLexer.g4', stdout=archive)
         archive.seek(0)
         run('tar', '-xf', '-', cwd=dest, stdin=archive)
@@ -34,6 +35,7 @@ def main():
     parser.add_argument('--list', action='store_true')
     parser.add_argument('--verify', action='store_true', help='run course fixtures, edge cases and NTT oracle instead')
     parser.add_argument('--aggressive', action='store_true', help='also build and test the archived trial6 snapshot')
+    parser.add_argument('--removal', action='store_true', help='include lean before removal and default to three targeted checks')
     parser.add_argument('--rounds', type=int, default=6)
     parser.add_argument('--seed', type=int, default=41, help='second SPL input, in 0..1000')
     parser.add_argument('--cpu', type=int, help='optional Linux CPU affinity')
@@ -42,7 +44,12 @@ def main():
         parser.error('need positive rounds and seed in 0..1000')
     if (args.all and args.cases) or (args.verify and (args.cases or args.all)):
         parser.error('choose --verify, --all or case names')
-    versions = ['e56bd8f', 'current'] + (['trial6'] if args.aggressive else [])
+    versions = ['e56bd8f']
+    if args.removal:
+        versions.append('7b215f9')
+    versions.append('current')
+    if args.aggressive:
+        versions.append('trial6')
     os.environ.update(VERSIONS=' '.join(versions), ROUNDS=str(args.rounds), SEED=str(args.seed),
                       RAW='timings.jsonl', PYTHONDONTWRITEBYTECODE='1')
     if not os.getenv('ANTLR_JAR'):
@@ -51,10 +58,16 @@ def main():
         os.environ['ANTLR_JAR'] = str(next((p for p in jars if p.is_file()), jars[-1]))
     from mixed import cases
     from suite import suite
+    default_names = SMOKE
+    if args.removal and not args.all:
+        cases['public_sample'] = (1000000, (REPO/'examples/sample.spl').read_text())
+        for name in ('dot_store', 'column_acc'):
+            cases[name] = (300, (HERE/'evidence/removal'/f'{name}.spl').read_text())
+        default_names = ['public_sample', 'dot_store', 'column_acc']
     if args.list:
         print(*cases, sep='\n')
         return
-    names = list(cases) if args.all else args.cases or SMOKE
+    names = list(cases) if args.all else args.cases or default_names
     unknown = set(names) - cases.keys()
     if unknown:
         parser.error('unknown cases: ' + ', '.join(sorted(unknown)))
@@ -78,7 +91,7 @@ def main():
             for part in ('Makefile', 'Splc.g4', 'SplLexer.g4'):
                 shutil.copy2(REPO/part, dest/part)
         else:
-            snapshot(dest)
+            snapshot(dest, LEAN if version == '7b215f9' else BASE)
             if version == 'trial6':
                 run('git', 'apply', HERE/'reference/trial6.diff', cwd=dest)
         run('make', '-s', 'build', cwd=dest)
