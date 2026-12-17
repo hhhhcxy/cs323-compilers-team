@@ -11,6 +11,7 @@ import impl.ir.Operand;
 import impl.ir.Operand.Local;
 import impl.opt.loop.NaturalLoops.UnitCounter;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -23,8 +24,11 @@ final class LoopVectorize {
     private static final IrType I1 = IrType.I1.INSTANCE;
     private static final IrType I32 = IrType.I32.INSTANCE;
     private static final IrType I64 = IrType.I64.INSTANCE;
-    private static final IrType.Vector V32 = new IrType.Vector(4, I32);
-    private static final IrType.Vector V1 = new IrType.Vector(4, I1);
+    // Logical lanes, independent of the target ISA. Memory alignment stays at 4 bytes.
+    private static final int LOG_WIDTH = 4;
+    private static final int WIDTH = 1 << LOG_WIDTH;
+    private static final IrType.Vector V32 = new IrType.Vector(WIDTH, I32);
+    private static final IrType.Vector V1 = new IrType.Vector(WIDTH, I1);
     private static final Operand ZERO = new Operand.ZeroInit(V32);
 
     private record Address(Operand base, IrType type, List<Operand> prefix, int offset) {}
@@ -218,7 +222,7 @@ final class LoopVectorize {
             for (int j = 0; j < accesses.size(); j++) {
                 if (i == j) continue;
                 Access other = accesses.get(j);
-                // Check dependence across all four lanes for accesses sharing a root.
+                // Check dependence across all lanes for accesses sharing a root.
                 if (NaturalLoops.distinctMemoryRoots(licm, geps, store.pointer(), other.pointer())) continue;
                 Address a = store.address(), b = other.address();
                 if (a.equals(b) && (other.write() || j < i)) continue;
@@ -251,7 +255,7 @@ final class LoopVectorize {
         long rowWidth = arrayStride(a.type(), last - 1);
         // All prefix strides are multiples of the row width. Bound their sum
         // so sign-extended i32 differences cannot wrap byte offsets into adjacent lanes.
-        if (rowWidth < 4) return false;
+        if (rowWidth < WIDTH) return false;
         long strides = 0;
         for (int d = 0; d < last; d++) {
             if (a.prefix().get(d).equals(b.prefix().get(d))) continue;
@@ -270,7 +274,7 @@ final class LoopVectorize {
         }
         if (dim < 1) return false;
         long stride = arrayStride(a.type(), dim);
-        if (stride < 4 || stride > (1L << 28)) return false;
+        if (stride < WIDTH || stride > (1L << 28)) return false;
         Operand row = a.prefix().get(dim), otherRow = b.prefix().get(dim);
         if (row.type() != I32 || otherRow.type() != I32) return false;
         IndexOffset left = indexOffset(row, defs), right = indexOffset(otherRow, defs);
@@ -282,7 +286,7 @@ final class LoopVectorize {
         // The affine difference is modulo 2^32. After sign extension the
         // actual row difference can also be delta +/- 2^32.
         long wrapped = (delta - Long.signum(delta) * (1L << 32)) * stride + columnDelta;
-        return Math.abs(regular) >= 4 && Math.abs(wrapped) >= 4;
+        return Math.abs(regular) >= WIDTH && Math.abs(wrapped) >= WIDTH;
     }
 
     private static long arrayStride(IrType type, int dim) {
@@ -311,12 +315,15 @@ final class LoopVectorize {
                 : new IndexOffset(index, offset);
     }
 
-    private static Operand lanes(int a, int b, int c, int d) {
-        return new Operand.ConstVector(V32, List.of(Operand.i32(a), Operand.i32(b), Operand.i32(c), Operand.i32(d)));
+    // distance 0 enumerates lanes. A power of two pairs the halves of each reduction group.
+    private static Operand laneIndices(int distance) {
+        List<Operand.IntConst> indices = new ArrayList<>(WIDTH);
+        for (int i = 0; i < WIDTH; i++) indices.add(Operand.i32(i ^ distance));
+        return new Operand.ConstVector(V32, indices);
     }
 
     private static Operand lanes(int value) {
-        return lanes(value, value, value, value);
+        return new Operand.ConstVector(V32, Collections.nCopies(WIDTH, Operand.i32(value)));
     }
 
     private static Local shuffle(IrFunction fn, BasicBlock block, Operand value, Operand mask) {
@@ -327,7 +334,7 @@ final class LoopVectorize {
 
     private static Operand splat(IrFunction fn, BasicBlock pre, Operand value) {
         IrType.Vector type = value.type() == I1 ? V1 : V32;
-        if (value instanceof Operand.IntConst c) return new Operand.ConstVector(type, List.of(c, c, c, c));
+        if (value instanceof Operand.IntConst c) return new Operand.ConstVector(type, Collections.nCopies(WIDTH, c));
         Local lane = fn.freshReg(type);
         pre.add(new Inst.InsertElement(lane, new Operand.Undef(type), value, Operand.i32(0)));
         return shuffle(fn, pre, lane, ZERO);
@@ -362,7 +369,7 @@ final class LoopVectorize {
                     default -> 0;
                 };
                 Local first = fn.freshReg(V32);
-                vecPre.add(new Inst.InsertElement(first, lanes(id, id, id, id), init, Operand.i32(0)));
+                vecPre.add(new Inst.InsertElement(first, lanes(id), init, Operand.i32(0)));
                 initials.put(reduction, first);
             }
             values.put(reduction.phi().def(), fn.freshReg(V32));
@@ -373,7 +380,7 @@ final class LoopVectorize {
             if (inst instanceof Inst.Phi || scalarOnly.contains(inst)) continue;
             Address address = addresses.get(inst);
             Local ptr = address == null ? null
-                    : pointers.computeIfAbsent(address, a -> elementPointer(fn, vecBody, iv, a));
+                    : pointers.computeIfAbsent(address, a -> elementPointer(fn, vecPre, vecBody, iv, a));
             if (inst instanceof Inst.Load load) {
                 if (ptr == null) {
                     Local loaded = fn.freshReg(I32);
@@ -389,7 +396,7 @@ final class LoopVectorize {
             } else {
                 Local dest = fn.freshReg(inst.def().type() == I1 ? V1 : V32);
                 if (inst instanceof Inst.Cast cast)
-                    vecBody.add(new Inst.Select(dest, vector.apply(cast.source()), lanes(1, 1, 1, 1), ZERO));
+                    vecBody.add(new Inst.Select(dest, vector.apply(cast.source()), lanes(1), ZERO));
                 else if (inst instanceof Inst.Binary bin && (bin.op() == BinOp.SDIV || bin.op() == BinOp.SREM))
                     emitDivision(fn, vecBody, dest, bin, vector.apply(bin.left()));
                 else vecBody.add(inst.copyWith(dest, vector, label -> label));
@@ -397,13 +404,13 @@ final class LoopVectorize {
             }
         }
 
-        Local next = Unroll.binary(fn, vecBody, BinOp.ADD, iv, Operand.i32(4));
+        Local next = Unroll.binary(fn, vecBody, BinOp.ADD, iv, Operand.i32(WIDTH));
         Local dec = Unroll.binary(fn, vecBody, BinOp.SUB, count, Operand.i64(1));
         vecBody.addPhi(NaturalLoops.merge(count, chunks, vecPre, dec, vecBody));
         vecBody.addPhi(NaturalLoops.merge(iv, counter.start(), vecPre, next, vecBody));
         if (laneIv != null) {
-            Local first = Unroll.binary(fn, vecPre, BinOp.ADD, vector.apply(counter.start()), lanes(0, 1, 2, 3));
-            Local advance = Unroll.binary(fn, vecBody, BinOp.ADD, laneIv, lanes(4, 4, 4, 4));
+            Local first = Unroll.binary(fn, vecPre, BinOp.ADD, vector.apply(counter.start()), laneIndices(0));
+            Local advance = Unroll.binary(fn, vecBody, BinOp.ADD, laneIv, lanes(WIDTH));
             vecBody.addPhi(NaturalLoops.merge(laneIv, first, vecPre, advance, vecBody));
         }
         Map<Operand, Operand> last = new HashMap<>();
@@ -465,7 +472,7 @@ final class LoopVectorize {
             pre.insertBeforeTerminator(new Inst.Select(safeTrips, limit, distance, trips));
             trips = safeTrips;
         }
-        Local enough = Unroll.compare(fn, pre, CmpPred.SGE, trips, Operand.i64(4));
+        Local enough = Unroll.compare(fn, pre, CmpPred.SGE, trips, Operand.i64(WIDTH));
         if (inclusive) {
             Local finite = Unroll.compare(fn, pre, CmpPred.NE, counter.bound(), Operand.i32(Integer.MAX_VALUE));
             enough = Unroll.binary(fn, pre, BinOp.AND, enough, finite);
@@ -484,26 +491,36 @@ final class LoopVectorize {
                     Operand.i64((long) Integer.MAX_VALUE - max + (inclusive ? 0 : 1)));
             enough = Unroll.binary(fn, pre, BinOp.AND, enough, high);
         }
-        Local chunks = Unroll.binary(fn, pre, BinOp.LSHR, trips, Operand.i64(2));
+        Local chunks = Unroll.binary(fn, pre, BinOp.LSHR, trips, Operand.i64(LOG_WIDTH));
         pre.setTerminator(new Inst.Branch(enough, vecPre.label(), tail.label()));
         return chunks;
     }
 
-    private static Local elementPointer(IrFunction fn, BasicBlock block, Local iv, Address address) {
+    private static Local elementPointer(IrFunction fn, BasicBlock pre, BasicBlock block, Local iv, Address address) {
         Operand index = address.offset() == 0 ? iv
                 : Unroll.binary(fn, block, BinOp.ADD, iv, Operand.i32(address.offset()));
         List<Operand> indices = new ArrayList<>(address.prefix());
-        indices.add(index);
         Local ptr = fn.freshReg(IrType.Ptr.INSTANCE);
-        block.add(new Inst.Gep(ptr, address.type(), address.base(), indices));
+        if (indices.stream().anyMatch(i -> i instanceof Local)) {
+            // Only the last index varies. Compute the address of column zero once.
+            Local row = fn.freshReg(IrType.Ptr.INSTANCE);
+            indices.add(Operand.i32(0));
+            pre.add(new Inst.Gep(row, address.type(), address.base(), indices));
+            block.add(new Inst.Gep(ptr, I32, row, List.of(index)));
+        } else {
+            indices.add(index);
+            block.add(new Inst.Gep(ptr, address.type(), address.base(), indices));
+        }
         return ptr;
     }
 
     private static Local horizontal(IrFunction fn, BasicBlock block, Reduction reduction, Operand value) {
-        Operand pairs = combine(fn, block, reduction, value, shuffle(fn, block, value, lanes(2, 3, 0, 1)));
-        Operand all = combine(fn, block, reduction, pairs, shuffle(fn, block, pairs, lanes(1, 0, 3, 2)));
+        for (int distance = WIDTH / 2; distance > 0; distance /= 2) {
+            Operand other = shuffle(fn, block, value, laneIndices(distance));
+            value = combine(fn, block, reduction, value, other);
+        }
         Local scalar = fn.freshReg(I32);
-        block.add(new Inst.ExtractElement(scalar, all, Operand.i32(0)));
+        block.add(new Inst.ExtractElement(scalar, value, Operand.i32(0)));
         return scalar;
     }
 

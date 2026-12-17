@@ -91,7 +91,12 @@ public final class IrFunction {
         sb.append("define ");
         if (!name.equals("@main0")) sb.append("internal ");
         sb.append(returnType.llvm()).append(' ').append(name)
-          .append('(').append(params).append(") {\n");
+          .append('(').append(params).append(')');
+        // Use AVX2 only in functions that actually contain SIMD instructions.
+        boolean vector = blocks.stream().flatMap(bb -> bb.instructions().stream())
+                .anyMatch(inst -> inst.def() != null && inst.def().type() instanceof IrType.Vector);
+        if (vector) sb.append(" \"target-features\"=\"+avx2\"");
+        sb.append(" {\n");
         for (BasicBlock bb : blocks) {
             sb.append(bb.label()).append(":\n");
             for (Inst inst : bb.instructions()) {

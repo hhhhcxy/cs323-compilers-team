@@ -2,7 +2,7 @@
 
 ## 当前版本与复测
 
-当前 p6 采用 Round 4 加四项精简优化，已撤下模递推并行化与循环交换。参见 [优化说明](OPTIMIZATIONS.md) 和 [队内对照测试](team-tests/p6/README.md)。运行 `python3 team-tests/p6/compare.py` 可对照原版与当前工作区，追加 `--aggressive` 可独立测试归档实验版。用 `--verify` 检查输出和边界情况。测试工具不进入 OJ 包。
+当前 p6 已应用 **Speed**，每组处理 16 个 i32，仅含向量指令的函数启用 AVX2。运行相应程序需要 AVX2 支持。Speed 尚待 OJ 验证，参见 [优化说明与四个备选方案](OPTIMIZATIONS.md)、[本地性能对照](team-tests/p6/evidence/speed.csv) 和 [队内复测方法](team-tests/p6/README.md)。运行 `python3 team-tests/p6/compare.py --verify` 检查输出和边界情况。测试工具和实验数据不进入 OJ 包。
 
 ## 历史迁移记录
 

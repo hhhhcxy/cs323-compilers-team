@@ -120,6 +120,18 @@ final class ValueNumbering {
             } else if (cmp.left() instanceof IntConst a && cmp.right() instanceof IntConst b) {
                 replacement = ConstantFolding.compare(cmp.pred(), a, b);
             } else if (cmp.right() instanceof IntConst c) {
+                if (c.value() == 0 && (cmp.pred() == Inst.CmpPred.EQ || cmp.pred() == Inst.CmpPred.NE)
+                        && definitions.get(cmp.left()) instanceof Inst.Binary rem && rem.op() == SREM
+                        && rem.def().type() == IrType.I32.INSTANCE && rem.right() instanceof IntConst divisor
+                        && Math.abs(divisor.value()) > 1) {
+                    int d = Math.abs(divisor.asI32());
+                    if ((d & (d - 1)) == 0) {
+                        Local low = fn.freshReg(IrType.I32.INSTANCE);
+                        out.add(new Inst.Binary(low, AND, rem.left(), Operand.i32(d - 1)));
+                        cmp.setLeft(low);
+                        changed = true;
+                    }
+                }
                 replacement = compareLimit(cmp, c);
                 Operand test = cmp.left();
                 boolean extended = false;
@@ -160,14 +172,55 @@ final class ValueNumbering {
                     return;
                 }
             } else if (s.def().type() instanceof IrType.I32
+                    && definitions.get(s.falseValue()) instanceof Inst.Phi phi
+                    && s.def().equals(phi.valueFrom(currentBlockLabel))
+                    && definitions.get(s.trueValue()) instanceof Inst.Binary add && add.op() == ADD
+                    && !(definitions.get(s.condition()) instanceof Inst.ICmp cmp
+                         && (isRemainder(cmp.left()) || isRemainder(cmp.right())))
+                    && (add.left().equals(s.falseValue()) || add.right().equals(s.falseValue()))) {
+                // select(ok, acc + x, acc) = acc + select(ok, x, 0).
+                Operand acc = s.falseValue();
+                Operand term = add.left().equals(acc) ? add.right() : add.left();
+                Local masked = fn.freshReg(IrType.I32.INSTANCE);
+                out.add(new Inst.Select(masked, s.condition(), term, Operand.i32(0)));
+                inst = new Inst.Binary(s.def(), ADD, acc, masked);
+                changed = true;
+            } else if (s.def().type() instanceof IrType.I32
+                    && definitions.get(s.trueValue()) instanceof Inst.Binary a
+                    && definitions.get(s.falseValue()) instanceof Inst.Binary b
+                    && a.op() == ADD && b.op() == ADD
+                    // Keep immediate offsets in address and remainder corrections.
+                    && !(a.right() instanceof IntConst && b.right() instanceof IntConst)
+                    && (a.left().equals(b.left()) || a.left().equals(b.right())
+                            || a.right().equals(b.left()) || a.right().equals(b.right()))) {
+                Operand common = a.left().equals(b.left()) || a.left().equals(b.right()) ? a.left() : a.right();
+                Local part = fn.freshReg(IrType.I32.INSTANCE);
+                out.add(new Inst.Select(part, s.condition(), a.left().equals(common) ? a.right() : a.left(),
+                        b.left().equals(common) ? b.right() : b.left()));
+                inst = new Inst.Binary(s.def(), ADD, common, part);
+                changed = true;
+            } else if (s.def().type() instanceof IrType.I32
                     && definitions.get(s.condition()) instanceof Inst.Select both
                     && Operand.i1(false).equals(both.falseValue())
                     && definitions.get(both.condition()) instanceof Inst.ICmp
-                    && definitions.get(both.trueValue()) instanceof Inst.ICmp) {
+                    && definitions.get(both.trueValue()) instanceof Inst.ICmp cmp) {
                 // All three operands already exist. No new loads or speculative evaluation.
                 Local tmp = fn.freshReg(s.def().type());
-                out.add(new Inst.Select(tmp, both.trueValue(), s.trueValue(), s.falseValue()));
-                inst = new Inst.Select(s.def(), both.condition(), tmp, s.falseValue());
+                Operand x = s.trueValue(), best = s.falseValue();
+                Inst.CmpPred pred = cmp.left().equals(x) && cmp.right().equals(best) ? cmp.pred()
+                        : cmp.left().equals(best) && cmp.right().equals(x) ? cmp.pred().swapOperands() : null;
+                boolean min = pred == Inst.CmpPred.SLT || pred == Inst.CmpPred.SLE;
+                if (min || pred == Inst.CmpPred.SGT || pred == Inst.CmpPred.SGE) {
+                    // If the guard fails, use the identity of min/max instead of reading best twice.
+                    Operand neutral = Operand.i32(min ? Integer.MAX_VALUE : Integer.MIN_VALUE);
+                    out.add(new Inst.Select(tmp, both.condition(), x, neutral));
+                    Local test = fn.freshReg(IrType.I1.INSTANCE);
+                    out.add(new Inst.ICmp(test, pred, tmp, best));
+                    inst = new Inst.Select(s.def(), test, tmp, best);
+                } else {
+                    out.add(new Inst.Select(tmp, both.trueValue(), x, best));
+                    inst = new Inst.Select(s.def(), both.condition(), tmp, best);
+                }
                 changed = true;
             } else if (Operand.i32(1).equals(s.trueValue()) && Operand.i32(0).equals(s.falseValue())) {
                 changed = true;
@@ -204,6 +257,10 @@ final class ValueNumbering {
             defBlock.put(inst.def(), currentBlockLabel);
             out.add(inst);
         }
+    }
+
+    private boolean isRemainder(Operand operand) {
+        return definitions.get(operand) instanceof Inst.Binary bin && bin.op() == SREM;
     }
 
     private static IntConst compareLimit(Inst.ICmp cmp, IntConst c) {
@@ -295,6 +352,23 @@ final class ValueNumbering {
         Inst px = definitions.get(x), py = definitions.get(y);
         switch (b.op()) {
             case ADD -> {
+                // Group two independent loads before adding them to the reduction.
+                if (type == IrType.I32.INSTANCE && (px instanceof Inst.Load || py instanceof Inst.Load)) {
+                    Operand partial = px instanceof Inst.Load ? y : x;
+                    if (definitions.get(partial) instanceof Inst.Binary sum && sum.op() == ADD) {
+                        Operand acc = definitions.get(sum.left()) instanceof Inst.Phi ? sum.left() : sum.right();
+                        Operand term = sum.left().equals(acc) ? sum.right() : sum.left();
+                        if (definitions.get(acc) instanceof Inst.Phi phi && b.def().equals(phi.valueFrom(currentBlockLabel))
+                                && definitions.get(term) instanceof Inst.Load) {
+                            Local pair = fn.freshReg(type);
+                            out.add(new Inst.Binary(pair, ADD, term, px instanceof Inst.Load ? x : y));
+                            b.setLeft(acc);
+                            b.setRight(pair);
+                            changed = true;
+                            return null;
+                        }
+                    }
+                }
                 if (px instanceof Inst.Binary prev && prev.op() == SUB && prev.right().equals(y))
                     return prev.left();
                 if (py instanceof Inst.Binary prev && prev.op() == SUB && prev.right().equals(x))
