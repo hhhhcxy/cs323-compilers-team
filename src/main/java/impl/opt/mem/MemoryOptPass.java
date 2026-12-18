@@ -118,7 +118,8 @@ public final class MemoryOptPass implements OptimizationPass {
                     } else if (inst instanceof Inst.Store store) {
                         recordAccess(summary, store.address(), true, fn, locals, geps);
                         if (store.value().type() instanceof IrType.Ptr) summary.access(null, true);
-                    } else if (inst instanceof Inst.Call call && !RUNTIME.contains(call.callee())) {
+                    } else if (inst instanceof Inst.Call call && !call.isPureIntrinsic()
+                            && !RUNTIME.contains(call.callee())) {
                         if (call.callee().equals("@memset") && !call.args().isEmpty()) {
                             recordAccess(summary, call.args().get(0), true, fn, locals, geps);
                             continue;

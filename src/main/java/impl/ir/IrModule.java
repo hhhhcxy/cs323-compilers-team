@@ -1,6 +1,7 @@
 package impl.ir;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -62,8 +63,23 @@ public final class IrModule {
 
     public String render() {
         StringBuilder sb = new StringBuilder();
+        var declared = new HashSet<String>();
         for (String decl : declarations) {
             sb.append(decl).append('\n');
+            int name = decl.indexOf('@'), args = decl.indexOf('(', name);
+            if (name >= 0 && args > name) declared.add(decl.substring(name, args).trim());
+        }
+        for (IrFunction fn : functions()) {
+            for (BasicBlock block : fn.blocks()) {
+                for (Inst inst : block.instructions()) {
+                    if (!(inst instanceof Inst.Call call) || !call.isPureIntrinsic()
+                            || !declared.add(call.callee())) continue;
+                    StringJoiner args = new StringJoiner(", ");
+                    for (Operand arg : call.args()) args.add(arg.type().llvm());
+                    sb.append("declare ").append(call.returnType().llvm()).append(' ')
+                      .append(call.callee()).append('(').append(args).append(")\n");
+                }
+            }
         }
         for (StructDef s : structs) {
             StringJoiner fields = new StringJoiner(", ");

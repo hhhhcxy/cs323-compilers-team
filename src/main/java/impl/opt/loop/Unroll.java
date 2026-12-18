@@ -11,6 +11,7 @@ import impl.ir.Operand.Local;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -23,7 +24,7 @@ final class Unroll {
 
     private Unroll() {}
 
-    // A true result means the backedge was removed.
+    // Request CFG rediscovery when a backedge was removed or redirected.
     static boolean tryExpand(IrFunction fn, BasicBlock pre, BasicBlock body, BasicBlock exit, Inst.Branch br,
                              boolean preferPointerLsr) {
         if (body.instructions().size() > 48) return false;
@@ -38,7 +39,8 @@ final class Unroll {
                 weight += inst instanceof Inst.Binary bin && bin.op().mayTrap() ? 7 : 1;
             for (Operand use : inst.uses()) uses.merge(use, 1, Integer::sum);
         }
-        if (!(defs.get(br.condition()) instanceof Inst.ICmp cmp)) return false;
+        if (!(defs.get(br.condition()) instanceof Inst.ICmp cmp))
+            return chain(fn, body, body, List.of(body), exit, 4);
         List<Inst.Phi> phis = body.phis();
         for (Inst.Phi phi : phis) {
             if (!(phi.def().type() instanceof IrType.I32)) continue;
@@ -46,12 +48,15 @@ final class Unroll {
             if (start == null || defs.containsKey(start) || start instanceof Operand.Undef
                     || !(defs.get(next) instanceof Inst.Binary update)) continue;
             int step = constStep(update, phi.def());
-            if (step == 0) continue;
             boolean left = cmp.left().equals(next);
             if (!left && !cmp.right().equals(next)) continue;
             Operand bound = left ? cmp.right() : cmp.left();
             CmpPred pred = left ? cmp.pred() : cmp.pred().swapOperands();
             if (defs.containsKey(bound) || bound instanceof Operand.Undef) continue;
+            if (step == 0) {
+                if (variable(fn, pre, body, exit, phi, start, bound, pred, update, defs)) return false;
+                continue;
+            }
             boolean ordered = step > 0 ? pred == CmpPred.SLT || pred == CmpPred.SLE
                     : pred == CmpPred.SGT || pred == CmpPred.SGE;
             if (!ordered && !((step == 1 || step == -1) && pred == CmpPred.NE)) continue;
@@ -78,7 +83,162 @@ final class Unroll {
             expand(fn, pre, body, exit, phis, counter, defs, uses, escapes, skip, weight <= 24 ? 3 : 2);
             return false;
         }
-        return false;
+        return chain(fn, body, body, List.of(body), exit, 4);
+    }
+
+    // Compare sext(iv) against bound - 3*step. The first three updates
+    // cannot wrap. The fourth is the original i32 update, including wrap,
+    // so sign-extend its actual result for the next group test.
+    private static boolean variable(IrFunction fn, BasicBlock pre, BasicBlock tail, BasicBlock exit,
+                                    Inst.Phi iv, Operand start, Operand bound, CmpPred pred,
+                                    Inst.Binary update, Map<Operand, Inst> defs) {
+        boolean up = pred == CmpPred.SLT || pred == CmpPred.SLE;
+        if (!up && pred != CmpPred.SGT && pred != CmpPred.SGE) return false;
+        boolean sub = update.op() == BinOp.SUB;
+        if (!sub && update.op() != BinOp.ADD) return false;
+        Operand step = update.left().equals(iv.def()) ? update.right()
+                : !sub && update.right().equals(iv.def()) ? update.left() : null;
+        if (!(step instanceof Local) || defs.containsKey(step) || tail.instructions().size() > 24) return false;
+        Local sign = compare(fn, pre, up != sub ? CmpPred.SGT : CmpPred.SLT, step, Operand.i32(0));
+        Local span = binary(fn, pre, BinOp.MUL, wide(fn, pre, step), Operand.i64(sub ? -3 : 3));
+        Local limit = binary(fn, pre, BinOp.SUB, wide(fn, pre, bound), span);
+        Local enough = compare(fn, pre, pred, wide(fn, pre, start), limit);
+        BasicBlock main = new BasicBlock(fn.freshLabel("stride4"));
+        BasicBlock rem = new BasicBlock(fn.freshLabel("strideRem"));
+        BasicBlock done = new BasicBlock(fn.freshLabel("strideExit"));
+        pre.setTerminator(new Inst.Branch(binary(fn, pre, BinOp.AND, sign, enough), main.label(), tail.label()));
+        List<Inst.Phi> phis = tail.phis();
+        Map<Operand, Operand> initial = new HashMap<>();
+        for (Inst.Phi phi : phis) initial.put(phi.def(), fn.freshReg(phi.def().type()));
+        var inputs = initial;
+        Map<Operand, Operand> last = initial;
+        Operand cond = ((Inst.Branch) tail.terminator()).condition();
+        boolean live = tail.instructions().stream().anyMatch(i -> !i.isTerminator() && i.uses().contains(cond))
+                || fn.blocks().stream().filter(b -> b != tail).flatMap(b -> b.instructions().stream())
+                .anyMatch(i -> i.uses().contains(cond));
+        Set<Inst> skip = live ? Set.of() : Set.of(defs.get(cond));
+        for (int i = 0; i < 4; i++) {
+            last = cloneLane(fn, tail, main, inputs, skip);
+            inputs = nextInputs(phis, tail, last);
+        }
+        for (Inst.Phi phi : phis) {
+            Operand value = inputs.get(phi.def());
+            main.addPhi(NaturalLoops.merge((Local) initial.get(phi.def()), phi.valueFrom(pre.label()), pre, value, main));
+            phi.incomings().add(new Inst.PhiIncoming(value, rem.label()));
+        }
+        Operand next = inputs.get(iv.def());
+        main.add(new Inst.Branch(compare(fn, main, pred, wide(fn, main, next), limit), main.label(), rem.label()));
+        rem.add(new Inst.Branch(compare(fn, rem, pred, next, bound), tail.label(), done.label()));
+        NaturalLoops.mergeEscapes(fn, Set.of(tail.label()), tail, Map.of(), rem, last, done, exit);
+        ((Inst.Branch) tail.terminator()).setFalseLabel(done.label());
+        done.add(new Inst.Jump(exit.label()));
+        fn.blocks().addAll(List.of(main, rem, done));
+        return true;
+    }
+
+    static Local wide(IrFunction fn, BasicBlock block, Operand value) {
+        Local dest = fn.freshReg(IrType.I64.INSTANCE);
+        block.insertBeforeTerminator(new Inst.Cast(dest, Inst.CastOp.SEXT, value));
+        return dest;
+    }
+
+    // Chain copies without moving tests across loads. Each original exit edge
+    // has a corresponding edge in every copy. Preserve existing phi inputs
+    // and create exit phis for values previously used directly downstream.
+    static boolean chain(IrFunction fn, BasicBlock head, BasicBlock latch, List<BasicBlock> region,
+                         BasicBlock exit, int factor) {
+        boolean single = head == latch;
+        // A load scan carrying a pointer into the exit would multiply
+        // both the pointer copies and branch sites on short searches.
+        if (single && exit.phis().stream().anyMatch(p -> p.def().type() instanceof IrType.Ptr)) return false;
+        var defs = NaturalLoops.definitions(region);
+        Set<String> inside = new HashSet<>();
+        List<BasicBlock> exiting = new ArrayList<>();
+        int size = 0;
+        for (BasicBlock b : region) {
+            inside.add(b.label());
+            if (b.successors().contains(exit.label())) exiting.add(b);
+            size += b.instructions().size();
+            for (Inst inst : b.instructions()) {
+                if (inst instanceof Inst.Call || inst instanceof Inst.Alloca
+                        || single && (inst instanceof Inst.Store || inst instanceof Inst.Binary && !Licm.pure(inst)))
+                    return false;
+            }
+        }
+        if (size > (single ? 16 : 18) || exiting.isEmpty()) return false;
+        for (BasicBlock b : region)
+            for (String target : b.successors())
+                if (!inside.contains(target) && !target.equals(exit.label())) return false;
+        List<Inst.Phi> phis = head.phis(), outputs = exit.phis();
+        Map<Operand, Local> escapes = new LinkedHashMap<>();
+        for (BasicBlock b : fn.blocks()) {
+            if (inside.contains(b.label())) continue;
+            for (Inst inst : b.instructions()) {
+                if (b == exit && inst instanceof Inst.Phi) continue;
+                for (Operand value : inst.uses())
+                    if (defs.containsKey(value)) escapes.computeIfAbsent(value, v -> fn.freshReg(v.type()));
+            }
+        }
+        if (!escapes.isEmpty()) {
+            for (BasicBlock b : fn.blocks())
+                if (!inside.contains(b.label()) && b.successors().contains(exit.label())) return false;
+            for (BasicBlock b : fn.blocks()) {
+                if (inside.contains(b.label())) continue;
+                for (Inst inst : b.instructions()) {
+                    if (b == exit && inst instanceof Inst.Phi) continue;
+                    inst.replaceUses(v -> escapes.containsKey(v) ? escapes.get(v) : v);
+                }
+            }
+            escapes.forEach((value, local) -> {
+                List<Inst.PhiIncoming> incoming = new ArrayList<>();
+                for (BasicBlock b : exiting) incoming.add(new Inst.PhiIncoming(value, b.label()));
+                Inst.Phi phi = new Inst.Phi(local, incoming);
+                exit.addPhi(phi);
+                outputs.add(phi);
+            });
+        }
+
+        Inst originalBack = latch.terminator();
+        BasicBlock previous = latch;
+        Map<Operand, Operand> values = Map.of();
+        for (int i = 1; i < factor; i++) {
+            Map<Operand, Operand> lane = nextInputs(phis, latch, values);
+            Map<String, String> labels = new HashMap<>();
+            for (BasicBlock b : region) {
+                labels.put(b.label(), fn.freshLabel("lane"));
+                for (Inst inst : b.instructions())
+                    if (inst.def() != null && !lane.containsKey(inst.def()))
+                        lane.put(inst.def(), fn.freshReg(inst.def().type()));
+            }
+            BasicBlock back = null;
+            for (BasicBlock b : region) {
+                BasicBlock copy = new BasicBlock(labels.get(b.label()));
+                for (Inst inst : b.instructions()) {
+                    if (b == head && inst instanceof Inst.Phi) continue;
+                    if (b == latch && inst.isTerminator()) inst = originalBack;
+                    copy.add(inst.copyWith((Local) lane.get(inst.def()), v -> lane.getOrDefault(v, v),
+                            s -> s.equals(head.label()) ? s : labels.getOrDefault(s, s)));
+                }
+                if (b == latch) back = copy;
+                fn.blocks().add(copy);
+            }
+            for (Inst.Phi phi : outputs) {
+                for (BasicBlock b : exiting) {
+                    Operand old = phi.valueFrom(b.label());
+                    phi.incomings().add(new Inst.PhiIncoming(lane.getOrDefault(old, old), labels.get(b.label())));
+                }
+            }
+            previous.setTerminator(previous.terminator().copyWith(null, v -> v,
+                    s -> s.equals(head.label()) ? labels.get(s) : s));
+            previous = back;
+            values = lane;
+        }
+        var next = nextInputs(phis, latch, values);
+        for (Inst.Phi phi : phis) {
+            phi.removePredecessor(latch.label());
+            phi.incomings().add(new Inst.PhiIncoming(next.get(phi.def()), previous.label()));
+        }
+        return true;
     }
 
     static int constStep(Inst.Binary update, Operand iv) {

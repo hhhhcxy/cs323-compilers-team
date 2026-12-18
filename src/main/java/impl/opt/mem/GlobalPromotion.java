@@ -11,7 +11,6 @@ import impl.opt.OptimizationPass;
 import impl.opt.mem.MemoryOptPass.CallEffects;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -85,22 +84,14 @@ public final class GlobalPromotion implements OptimizationPass {
 
             Set<Operand> loads = new LinkedHashSet<>();
             Set<Operand> blockedByCall = new HashSet<>();
-            Map<Operand, BasicBlock> firstStore = new HashMap<>();
-            Set<Operand> multipleStoreBlocks = new HashSet<>();
-            boolean pureAdditiveScc = scc.size() <= 2;
+            Set<Operand> stores = new HashSet<>();
             for (BasicBlock block : scc) {
                 for (Inst inst : block.instructions()) {
                     if (inst instanceof Inst.Load load && globals.contains(load.address())) {
                         loads.add(load.address());
                     } else if (inst instanceof Inst.Store store) {
-                        if (globals.contains(store.address())) {
-                            BasicBlock previous = firstStore.putIfAbsent(store.address(), block);
-                            if (previous != null && previous != block) multipleStoreBlocks.add(store.address());
-                        } else {
-                            pureAdditiveScc = false;
-                        }
-                    } else if (inst instanceof Inst.Call call) {
-                        pureAdditiveScc = false;
+                        if (globals.contains(store.address())) stores.add(store.address());
+                    } else if (inst instanceof Inst.Call call && !call.isPureIntrinsic()) {
                         if (isRuntime(call)) continue;
                         CallEffects effect = effects.get(call.callee());
                         if (effect == null || effect.unknownExternal()) {
@@ -112,41 +103,14 @@ public final class GlobalPromotion implements OptimizationPass {
                     }
                 }
             }
-            pureAdditiveScc = pureAdditiveScc && !firstStore.isEmpty() && hasOnlyAdditiveStores(scc);
             for (Operand global : loads) {
-                if (!blockedByCall.contains(global)
-                        && (multipleStoreBlocks.contains(global) || scc.size() >= 3
-                            || (pureAdditiveScc && firstStore.containsKey(global)))) {
+                if (!blockedByCall.contains(global) && (scc.size() >= 3 || stores.contains(global))) {
                     hot.add(global);
                     if (hot.size() == MAX_CACHED_GLOBALS) return List.copyOf(hot);
                 }
             }
         }
         return List.copyOf(hot);
-    }
-
-    private static boolean hasOnlyAdditiveStores(List<BasicBlock> scc) {
-        Map<Operand, Operand> loadedGlobals = new HashMap<>();
-        Map<Operand, Inst.Binary> additions = new HashMap<>();
-        for (BasicBlock block : scc) {
-            for (Inst inst : block.instructions()) {
-                if (inst instanceof Inst.Load load) loadedGlobals.put(load.dest(), load.address());
-                if (inst instanceof Inst.Binary bin && (bin.op() == Inst.BinOp.ADD || bin.op() == Inst.BinOp.SUB)) {
-                    additions.put(bin.def(), bin);
-                }
-            }
-        }
-        for (BasicBlock block : scc) {
-            for (Inst inst : block.instructions()) {
-                if (!(inst instanceof Inst.Store store)) continue;
-                Inst.Binary bin = additions.get(store.value());
-                if (bin == null) return false;
-                boolean left = store.address().equals(loadedGlobals.get(bin.left()));
-                boolean right = store.address().equals(loadedGlobals.get(bin.right()));
-                if (bin.op() == Inst.BinOp.ADD ? left == right : !left || right) return false;
-            }
-        }
-        return true;
     }
 
     private static boolean isRuntime(Inst.Call call) {
@@ -178,7 +142,7 @@ public final class GlobalPromotion implements OptimizationPass {
                 } else if (inst instanceof Inst.Store store && slots.containsKey(store.address())) {
                     store.setAddress(slots.get(store.address()));
                 }
-                if (inst instanceof Inst.Call call && !isRuntime(call)) {
+                if (inst instanceof Inst.Call call && !call.isPureIntrinsic() && !isRuntime(call)) {
                     syncCall(fn, rewritten, call, effects.get(call.callee()), slots);
                     continue;
                 }

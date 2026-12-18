@@ -50,6 +50,7 @@ final class Licm {
             return !b.op().mayTrap() || b.right() instanceof Operand.IntConst divisor
                     && !(divisor.type() instanceof IrType.I1) && divisor.value() != 0 && divisor.value() != -1;
         }
+        if (inst instanceof Inst.Call call) return call.isPureIntrinsic();
         return inst instanceof Inst.ICmp || inst instanceof Inst.Cast || inst instanceof Inst.Select
                 || inst instanceof Inst.Gep || inst instanceof Inst.ExtractValue || inst instanceof Inst.InsertValue;
     }
@@ -233,7 +234,7 @@ final class Licm {
             for (Inst inst : block.instructions()) {
                 if (inst.def() != null) varying.add(inst.def());
                 if (inst instanceof Inst.Store store) writes.add(store);
-                if (inst instanceof Inst.Call call) {
+                if (inst instanceof Inst.Call call && !call.isPureIntrinsic()) {
                     switch (call.callee()) {
                         case "@read", "@write", "@__spl_pow" -> {}
                         case "@memset" -> {

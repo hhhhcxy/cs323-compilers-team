@@ -140,6 +140,15 @@ final class NaturalLoops {
         return loops;
     }
 
+    boolean smallForInlining() {
+        var loops = discover(CfgAnalysis.computeDominators(fn));
+        if (loops.isEmpty()) return true;
+        if (loops.size() != 1 || loops.get(0).latches().size() != 1) return false;
+        Loop loop = loops.get(0);
+        return members(loop.head(), loop.latches()).stream()
+                .mapToInt(label -> blocks.get(label).instructions().size()).sum() <= 18;
+    }
+
     void optimize(Map<String, IrModule.StructDef> structs) {
         var dom = CfgAnalysis.computeDominators(fn);
         List<Loop> loops = discover(dom);
@@ -170,7 +179,8 @@ final class NaturalLoops {
             loops = discover(dom);
         }
         Set<BasicBlock> processed = new HashSet<>();
-        while (optimizeLoops(structs, dom, loops, processed)) {
+        Set<BasicBlock> interchanged = new HashSet<>();
+        while (optimizeLoops(structs, dom, loops, processed, interchanged)) {
             refreshCfg();
             mergeLinearBlocks();
             dom = CfgAnalysis.computeDominators(fn);
@@ -195,7 +205,7 @@ final class NaturalLoops {
     }
 
     private boolean optimizeLoops(Map<String, IrModule.StructDef> structs, CfgAnalysis.DominatorTree dom,
-                                  List<Loop> loops, Set<BasicBlock> processed) {
+                                  List<Loop> loops, Set<BasicBlock> processed, Set<BasicBlock> interchanged) {
         int beforeSplit = fn.blocks().size();
         Map<BasicBlock, BasicBlock> entries = new HashMap<>();
         for (Loop loop : loops) {
@@ -211,6 +221,24 @@ final class NaturalLoops {
             var body = members(loop.head(), loop.latches());
             licm.hoist(body, pre, guarded.get(pre) == loop.head(), loop.latches());
         }
+        for (Loop outer : loops) {
+            BasicBlock head = outer.head(), pre = entries.get(head);
+            if (outer.size() < 3 || outer.size() > 6 || outer.latches().size() != 1
+                    || pre == null || guarded.get(pre) != head || interchanged.contains(head)) continue;
+            if (LoopInterchange.tryInterchange(fn, pre, head, blocks.get(outer.latches().get(0)),
+                    members(head, outer.latches()), blocks, preds, guarded, entries, licm, structs)) {
+                interchanged.add(head);
+                return true;
+            }
+        }
+        for (Loop loop : loops) {
+            BasicBlock pre = entries.get(loop.head());
+            if (pre != null && loop.size() >= 2 && loop.size() <= 6 && loop.latches().size() == 1
+                    && guarded.get(pre) == loop.head() && flatten(loop, pre)) {
+                processed.add(loop.head());
+                return true;
+            }
+        }
         boolean collapsed = false;
         for (Loop loop : loops) {
             BasicBlock head = loop.head(), pre = entries.get(head);
@@ -223,7 +251,9 @@ final class NaturalLoops {
             }
             int before = fn.blocks().size();
             BasicBlock exit = blocks.get(br.falseLabel());
+            normalizeReduction(head);
             if (LoopVectorize.tryVectorize(fn, pre, head, exit, licm, structs)) collapsed = true;
+            else if (ModularLoopOpt.tryExpand(fn, pre, head, exit)) collapsed = true;
             else {
                 // Complete unrolling still wins for small constant loops. Keep
                 // strided address candidates intact for the final pointer pass.
@@ -235,7 +265,292 @@ final class NaturalLoops {
                 processed.addAll(fn.blocks().subList(before, fn.blocks().size()));
             }
         }
-        return collapsed;
+        if (collapsed) return true;
+        for (Loop loop : loops) {
+            BasicBlock head = loop.head();
+            if (loop.size() < 2 || loop.size() > 3 || loop.latches().size() != 1
+                    || !entries.containsKey(head) || !(head.terminator() instanceof Inst.Branch br)) continue;
+            BasicBlock latch = blocks.get(loop.latches().get(0));
+            if (!(latch.terminator() instanceof Inst.Jump)) continue;
+            var labels = members(head, loop.latches());
+            if (labels.contains(br.falseLabel()) || !labels.contains(br.trueLabel())) continue;
+            List<BasicBlock> region = labels.stream().sorted().map(blocks::get).toList();
+            if (region.stream().anyMatch(b -> b != head && (processed.contains(b) || !b.phis().isEmpty()
+                    || preds.get(b.label()).size() != 1))) continue;
+            if (Unroll.chain(fn, head, latch, region, blocks.get(br.falseLabel()), 4)) {
+                processed.add(head);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Keep the accumulator as the outermost add, just as for a masked
+    // delta. In wrapping i32 arithmetic (acc + a) - b == acc + (a - b).
+    private void normalizeReduction(BasicBlock head) {
+        var code = head.instructions();
+        if (code.size() > 80) return;
+        var defs = definitions(List.of(head));
+        for (Inst.Phi phi : head.phis()) {
+            if (phi.def().type() != IrType.I32.INSTANCE) continue;
+            Inst update = defs.get(phi.valueFrom(head.label()));
+            if (update instanceof Inst.Select sel) {
+                boolean onFalse = phi.def().equals(sel.falseValue());
+                boolean onTrue = phi.def().equals(sel.trueValue());
+                if (onFalse != onTrue) {
+                    Operand other = onFalse ? sel.trueValue() : sel.falseValue();
+                    if (defs.get(other) instanceof Inst.Binary add && add.op() == Inst.BinOp.ADD) {
+                        Operand term = add.left().equals(phi.def()) ? add.right()
+                                : add.right().equals(phi.def()) ? add.left() : null;
+                        if (term != null && !term.equals(phi.def())
+                                && fn.blocks().stream().flatMap(b -> b.instructions().stream())
+                                    .noneMatch(i -> i != sel && i.uses().contains(add.def()))) {
+                            code.remove(add);
+                            int index = code.indexOf(sel);
+                            Local delta = fn.freshReg(IrType.I32.INSTANCE);
+                            code.set(index, new Inst.Binary(sel.def(), Inst.BinOp.ADD, phi.def(), delta));
+                            code.add(index, new Inst.Select(delta, sel.condition(),
+                                    onFalse ? term : Operand.i32(0), onFalse ? Operand.i32(0) : term));
+                            defs.remove(sel.def());
+                            defs.remove(add.def());
+                            continue;
+                        }
+                    }
+                }
+            }
+            if (!(update instanceof Inst.Binary sub) || sub.op() != Inst.BinOp.SUB
+                    || !(defs.get(sub.left()) instanceof Inst.Binary add)
+                    || add.op() != Inst.BinOp.ADD) continue;
+            Operand term = add.left().equals(phi.def()) ? add.right()
+                    : add.right().equals(phi.def()) ? add.left() : null;
+            if (term == null || fn.blocks().stream().flatMap(b -> b.instructions().stream())
+                    .anyMatch(i -> i != sub && i.uses().contains(add.def())) || sub.right().equals(add.def())) continue;
+            code.remove(add);
+            int index = code.indexOf(sub);
+            code.set(index, new Inst.Binary(sub.def(), Inst.BinOp.ADD, phi.def(), add.def()));
+            code.add(index, new Inst.Binary(add.def(), Inst.BinOp.SUB, term, sub.right()));
+            defs.remove(sub.def());
+            defs.remove(add.def());
+        }
+    }
+
+    // Version only acyclic iteration bodies. The original loop remains the
+    // fallback, including its short-circuit loads and every exit value.
+    private boolean flatten(Loop loop, BasicBlock pre) {
+        BasicBlock head = loop.head(), latch = blocks.get(loop.latches().get(0));
+        Set<String> body = members(head, loop.latches());
+        List<BasicBlock> order = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (BasicBlock block : CfgAnalysis.reversePostOrder(fn)) {
+            if (!body.contains(block.label())) continue;
+            if (block != head && !seen.containsAll(preds.get(block.label()))) return false;
+            if (block != latch && !body.containsAll(block.successors())) return false;
+            seen.add(block.label());
+            order.add(block);
+        }
+        if (order.size() != body.size() || !(latch.terminator() instanceof Inst.Branch br)
+                || body.contains(br.falseLabel())) return false;
+        var defs = definitions(order);
+        UnitCounter counter = unitCounter(head, pre, latch, defs);
+        if (counter == null || counter.predicate() == Inst.CmpPred.NE
+                || Unroll.smallConstantTrips(counter.start(), counter.bound(), counter.predicate(), 1) > 0)
+            return false;
+
+        var geps = geps(fn);
+        Set<Dimension> checks = new LinkedHashSet<>();
+        Set<Operand> reads = new HashSet<>();
+        boolean conditional = false, written = false;
+        for (BasicBlock block : order) {
+            for (Inst inst : block.instructions()) {
+                if (inst.isTerminator()) continue;
+                if (inst instanceof Inst.Call || inst.uses().stream().anyMatch(Operand.Undef.class::isInstance))
+                    return false;
+                if (inst instanceof Inst.Load load) {
+                    if (load.def().type() != IrType.I32.INSTANCE || load.align() > 4
+                            || !dimensions(load.address(), geps, defs, counter.iv().def(), checks)) return false;
+                    reads.add(load.address());
+                    conditional |= block != head && block != latch;
+                } else if (inst instanceof Inst.Store store) {
+                    if (written || !reads.contains(store.address()) || store.align() > 4
+                            || store.value().type() != IrType.I32.INSTANCE) return false;
+                    written = true;
+                    conditional |= block != head && block != latch;
+                } else if (inst instanceof Inst.Phi phi) {
+                    if (phi.def().type() != IrType.I32.INSTANCE) return false;
+                } else if (!Licm.pure(inst)) return false;
+            }
+        }
+        if (!conditional || checks.isEmpty()) return false;
+
+        BasicBlock fast = new BasicBlock(fn.freshLabel("flatPre"));
+        BasicBlock flat = new BasicBlock(fn.freshLabel("flat"));
+        BasicBlock join = new BasicBlock(fn.freshLabel("flatExit"));
+        Map<Operand, Operand> values = new HashMap<>();
+        for (BasicBlock block : order)
+            for (Inst inst : block.instructions())
+                if (inst.def() != null) values.put(inst.def(), fn.freshReg(inst.def().type()));
+        Map<String, Map<String, Operand>> edges = new HashMap<>();
+        Map<Operand, Operand> loaded = new HashMap<>();
+        Set<Operand> carried = new HashSet<>();
+        for (Inst.Phi phi : head.phis()) carried.add(phi.def());
+        for (BasicBlock block : order) {
+            Map<String, Operand> incoming = edges.get(block.label());
+            Operand mask = Operand.i1(true);
+            if (block != head && block != latch) {
+                mask = null;
+                for (String pred : preds.get(block.label())) {
+                    Operand edge = incoming.get(pred);
+                    mask = mask == null ? edge : Unroll.binary(fn, flat, Inst.BinOp.OR, mask, edge);
+                }
+            }
+            for (Inst inst : block.instructions()) {
+                Local dest = (Local) values.get(inst.def());
+                if (inst.isTerminator()) break;
+                if (inst instanceof Inst.Phi phi && block != head) {
+                    foldMerge(flat, phi, incoming, values, defs, carried);
+                } else if (inst instanceof Inst.Store store) {
+                    Local result = fn.freshReg(IrType.I32.INSTANCE);
+                    flat.add(new Inst.Select(result, mask, values.getOrDefault(store.value(), store.value()),
+                            loaded.get(store.address())));
+                    flat.add(new Inst.Store(result, values.getOrDefault(store.address(), store.address())));
+                } else {
+                    flat.add(inst.copyWith(dest, v -> values.getOrDefault(v, v),
+                            s -> s.equals(pre.label()) ? fast.label() : flat.label()));
+                    if (inst instanceof Inst.Load load) loaded.put(load.address(), dest);
+                }
+            }
+            if (block == latch) break;
+            for (String target : block.successors()) {
+                Operand edge = mask;
+                if (block.terminator() instanceof Inst.Branch test) {
+                    Operand condition = values.getOrDefault(test.condition(), test.condition());
+                    if (target.equals(test.falseLabel())) condition = invert(flat, condition);
+                    edge = and(flat, mask, condition);
+                }
+                edges.computeIfAbsent(target, k -> new HashMap<>()).put(block.label(), edge);
+            }
+        }
+        fast.add(new Inst.Jump(flat.label()));
+        flat.add(new Inst.Branch(values.get(br.condition()), flat.label(), join.label()));
+        BasicBlock exit = blocks.get(br.falseLabel());
+        mergeEscapes(fn, body, latch, Map.of(), flat, values, join, exit);
+        join.add(new Inst.Jump(exit.label()));
+        // Drop dead arm arithmetic before the vectorizer counts accumulator uses.
+        Set<Operand> needed = new HashSet<>();
+        for (Inst inst : join.instructions()) needed.addAll(inst.uses());
+        for (Inst.Phi phi : flat.phis()) needed.addAll(phi.uses());
+        var it = flat.instructions().listIterator(flat.instructions().size());
+        while (it.hasPrevious()) {
+            Inst inst = it.previous();
+            if (inst.def() != null && !(inst instanceof Inst.Phi) && !needed.contains(inst.def())) it.remove();
+            else needed.addAll(inst.uses());
+        }
+        Operand safe = bounds(pre, counter, checks);
+        pre.setTerminator(new Inst.Branch(safe, fast.label(), head.label()));
+        br.setFalseLabel(join.label());
+        fn.blocks().addAll(List.of(fast, flat, join));
+        guarded.remove(pre);
+        guarded.put(fast, flat);
+        return true;
+    }
+
+    private Operand invert(BasicBlock block, Operand mask) {
+        return Unroll.binary(fn, block, Inst.BinOp.XOR, mask, Operand.i1(true));
+    }
+
+    private Operand and(BasicBlock block, Operand a, Operand b) {
+        return a.equals(Operand.i1(true)) ? b : Unroll.binary(fn, block, Inst.BinOp.AND, a, b);
+    }
+
+    private void foldMerge(BasicBlock flat, Inst.Phi phi, Map<String, Operand> edges,
+                           Map<Operand, Operand> values, Map<Operand, Inst> defs, Set<Operand> carried) {
+        Operand base = phi.incomings().get(0).value();
+        for (var inc : phi.incomings()) if (carried.contains(inc.value())) base = inc.value();
+        Operand result = values.getOrDefault(base, base);
+        Local dest = (Local) values.get(phi.def());
+        int count = 0;
+        for (var inc : phi.incomings()) if (!inc.value().equals(base)) count++;
+        if (count == 0) {
+            flat.add(new Inst.Binary(dest, Inst.BinOp.ADD, result, Operand.i32(0)));
+            return;
+        }
+        for (var inc : phi.incomings()) {
+            Operand rhs = inc.value();
+            if (rhs.equals(base)) continue;
+            Operand mask = edges.get(inc.blockLabel());
+            if (defs.get(rhs) instanceof Inst.Select sel
+                    && (base.equals(sel.trueValue()) || base.equals(sel.falseValue()))) {
+                boolean neg = base.equals(sel.trueValue());
+                Operand condition = values.getOrDefault(sel.condition(), sel.condition());
+                mask = and(flat, mask, neg ? invert(flat, condition) : condition);
+                rhs = neg ? sel.falseValue() : sel.trueValue();
+            }
+            Local next = --count == 0 ? dest : fn.freshReg(dest.type());
+            if (defs.get(rhs) instanceof Inst.Binary sum && sum.op() == Inst.BinOp.ADD
+                    && (sum.left().equals(base) || sum.right().equals(base))) {
+                Operand term = sum.left().equals(base) ? sum.right() : sum.left();
+                Local delta = fn.freshReg(dest.type());
+                flat.add(new Inst.Select(delta, mask, values.getOrDefault(term, term), Operand.i32(0)));
+                flat.add(new Inst.Binary(next, Inst.BinOp.ADD, result, delta));
+            } else flat.add(new Inst.Select(next, mask, values.getOrDefault(rhs, rhs), result));
+            result = next;
+        }
+    }
+
+    // A null fixed index denotes iv + offset. Require a typed, zero-rooted
+    // GEP chain all the way back to the actual global allocation.
+    private record Dimension(Operand fixed, long offset, long length) {}
+
+    private static boolean dimensions(Operand address, Map<Operand, Inst.Gep> geps, Map<Operand, Inst> defs,
+                                      Operand iv, Set<Dimension> checks) {
+        var path = new ArrayDeque<Inst.Gep>();
+        while (geps.containsKey(address)) {
+            Inst.Gep g = geps.get(address);
+            path.push(g);
+            address = g.basePtr();
+        }
+        if (!(address instanceof Operand.Global global) || path.isEmpty()) return false;
+        IrType type = global.valueType();
+        for (Inst.Gep g : path) {
+            if (!type.equals(g.baseType()) || g.indices().isEmpty()
+                    || !g.indices().get(0).equals(Operand.i32(0))) return false;
+            for (int i = 1; i < g.indices().size(); i++) {
+                if (!(type instanceof IrType.Array arr)) return false;
+                Operand index = g.indices().get(i);
+                if (index.type() != IrType.I32.INSTANCE || index instanceof Operand.Undef) return false;
+                long offset = 0;
+                if (defs.get(index) instanceof Inst.Binary op) {
+                    if (op.left().equals(iv) && op.right() instanceof Operand.IntConst c
+                            && (op.op() == Inst.BinOp.ADD || op.op() == Inst.BinOp.SUB))
+                        offset = op.op() == Inst.BinOp.ADD ? c.value() : -c.value();
+                    else if (op.op() == Inst.BinOp.ADD && op.right().equals(iv)
+                            && op.left() instanceof Operand.IntConst c) offset = c.value();
+                    else return false;
+                    index = iv;
+                }
+                if (!index.equals(iv) && defs.containsKey(index)) return false;
+                checks.add(new Dimension(index.equals(iv) ? null : index, offset, arr.length()));
+                type = arr.element();
+            }
+        }
+        return type == IrType.I32.INSTANCE;
+    }
+
+    private Operand bounds(BasicBlock pre, UnitCounter c, Set<Dimension> checks) {
+        Operand start = Unroll.wide(fn, pre, c.start()), end = Unroll.wide(fn, pre, c.bound());
+        if (c.predicate() == Inst.CmpPred.SLT)
+            end = Unroll.binary(fn, pre, Inst.BinOp.SUB, end, Operand.i64(1));
+        Operand safe = Unroll.compare(fn, pre, Inst.CmpPred.SLE, start, end);
+        safe = and(pre, safe, Unroll.compare(fn, pre, Inst.CmpPred.SLT, end, Operand.i64(Integer.MAX_VALUE)));
+        for (Dimension d : checks) {
+            Operand lo = start, hi = end;
+            if (d.fixed() != null) lo = hi = Unroll.wide(fn, pre, d.fixed());
+            // Compare before adding the offset. Both thresholds fit in i64.
+            long max = Math.min(d.length() - 1L, Integer.MAX_VALUE);
+            safe = and(pre, safe, Unroll.compare(fn, pre, Inst.CmpPred.SGE, lo, Operand.i64(-d.offset())));
+            safe = and(pre, safe, Unroll.compare(fn, pre, Inst.CmpPred.SLE, hi, Operand.i64(max - d.offset())));
+        }
+        return safe;
     }
 
     private void refreshCfg() {

@@ -7,6 +7,7 @@ import impl.ir.IrFunction;
 import impl.ir.IrModule;
 import impl.ir.Operand;
 import impl.opt.loop.LoopFuncOptPass;
+import impl.opt.mem.ArrayLayoutOpt;
 import impl.opt.mem.GlobalPromotion;
 import impl.opt.mem.MemoryOptPass;
 import impl.opt.scalar.ScalarOptPass;
@@ -46,13 +47,14 @@ public final class OptPipeline {
     private static List<OptimizationPass> buildPipeline(String mode) {
         if ("all".equals(mode)) {
             // Full decoupled pipeline:
-            // 1. MemOpt + ScalarOpt(false): SSA promotion, constant/Select/block cleanup inside every function.
+            // 1. Layout + MemOpt + ScalarOpt(false): SSA promotion, constant/Select/block cleanup inside every function.
             // 2. LoopFuncOpt(functions): tail-call elimination & bottom-up inlining.
             // 3. MemOpt + GlobalPromotion + ScalarOpt(false): memory and SSA cleanup after inlining.
             // 4. LoopFuncOpt(loops): loop rotation, LICM, and adaptive unrolling.
             // 5. ScalarOpt(false) + MemOpt + ScalarOpt(true): simplify and merge lanes, forward memory,
             //    then lower constant div/rem and GEP offsets before final cleanup.
             return List.of(
+                    new ArrayLayoutOpt(),
                     new MemoryOptPass(),
                     new ScalarOptPass(false),
                     new LoopFuncOptPass(true, false),
@@ -70,6 +72,7 @@ public final class OptPipeline {
         for (String token : mode.split(",")) {
             String part = token.trim();
             switch (part) {
+                case "layout" -> list.add(new ArrayLayoutOpt());
                 case "mem" -> list.add(new MemoryOptPass());
                 case "globals" -> list.add(new GlobalPromotion());
                 case "scalar" -> list.add(new ScalarOptPass(true));

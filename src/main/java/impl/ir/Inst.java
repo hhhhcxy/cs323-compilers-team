@@ -613,6 +613,10 @@ public sealed abstract class Inst permits Inst.Alloca, Inst.Load, Inst.Store, In
         public Operand.Local dest() { return dest; }
         public IrType returnType() { return returnType; }
         public String callee() { return callee; }
+        public boolean isPureIntrinsic() {
+            return callee.startsWith("@llvm.smin.") || callee.startsWith("@llvm.smax.")
+                    || callee.startsWith("@llvm.vector.reduce.");
+        }
         public List<Operand> args() { return args; }
 
         @Override public Operand.Local def() { return dest; }

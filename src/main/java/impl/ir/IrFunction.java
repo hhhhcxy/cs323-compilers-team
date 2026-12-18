@@ -92,10 +92,26 @@ public final class IrFunction {
         if (!name.equals("@main0")) sb.append("internal ");
         sb.append(returnType.llvm()).append(' ').append(name)
           .append('(').append(params).append(')');
-        // Use AVX2 only in functions that actually contain SIMD instructions.
         boolean vector = blocks.stream().flatMap(bb -> bb.instructions().stream())
-                .anyMatch(inst -> inst.def() != null && inst.def().type() instanceof IrType.Vector);
-        if (vector) sb.append(" \"target-features\"=\"+avx2\"");
+                .anyMatch(inst -> (inst.def() != null && inst.def().type() instanceof IrType.Vector)
+                        || inst.uses().stream().anyMatch(use -> use.type() instanceof IrType.Vector));
+        if (vector) {
+            String isa = System.getProperty("p6.vec.isa");
+            if (isa == null) isa = System.getenv("P6_VEC_ISA");
+            if (isa == null) isa = "avx512";
+            // At -O0, LLVM spills loop-carried ZMM accumulators on the backedge.
+            // Align their stack slots without changing the alignment of array accesses.
+            if (isa.equals("avx512") && blocks.stream().flatMap(bb -> bb.phis().stream())
+                    .anyMatch(phi -> phi.def().type() instanceof IrType.Vector v
+                            && v.lanes() == 16 && v.element() == IrType.I32.INSTANCE))
+                sb.append(" alignstack(64)");
+            String features = switch (isa) {
+                case "avx512" -> "+avx512f,+avx512dq,+avx512bw,+avx512vl";
+                case "avx2" -> "+avx2";
+                default -> "";
+            };
+            if (!features.isEmpty()) sb.append(" \"target-features\"=\"").append(features).append('"');
+        }
         sb.append(" {\n");
         for (BasicBlock bb : blocks) {
             sb.append(bb.label()).append(":\n");

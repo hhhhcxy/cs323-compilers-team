@@ -30,7 +30,12 @@ public final class LoopFuncOptPass implements OptimizationPass {
                 if (!fn.blocks().isEmpty()) FunctionTransforms.eliminateTailCalls(fn);
             }
             FunctionTransforms.inline(module);
-            AutoMemoize.run(module);
+            var memoized = AutoMemoize.run(module);
+            for (IrFunction fn : module.functions()) {
+                if (fn.blocks().isEmpty() || memoized.contains(fn)) continue;
+                FunctionTransforms.eliminateTailCalls(fn, true);
+                FunctionTransforms.inlineSelf(fn);
+            }
         }
         if (runLoops) {
             var structs = module.structMap();

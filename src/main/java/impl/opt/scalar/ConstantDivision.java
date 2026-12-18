@@ -184,6 +184,63 @@ final class ConstantDivision {
                 }
             }
         }
+        optimisticRanges(order, dominators);
+    }
+
+    // The preceding analysis provides conservative caps. Seed loop phis
+    // from entry edges only, then verify the whole system (including all
+    // backedges) before allowing any provisional range to reach lowering.
+    private void optimisticRanges(List<BasicBlock> order, CfgAnalysis.DominatorTree dom) {
+        Map<Local, Range> seeds = new HashMap<>();
+        List<Inst> work = new ArrayList<>();
+        for (BasicBlock b : order) {
+            for (Inst inst : b.instructions()) {
+                if (inst.def() == null || inst.def().type() != I32.INSTANCE) continue;
+                work.add(inst);
+                if (!(inst instanceof Inst.Phi phi)) continue;
+                Range seed = null;
+                boolean back = false;
+                for (var inc : phi.incomings()) {
+                    if (dom.dominates(b.label(), inc.blockLabel())) {
+                        back = true;
+                        continue;
+                    }
+                    Range r = range(inc.value());
+                    seed = seed == null ? r : union(seed, r);
+                }
+                if (back && seed != null && !seed.equals(FULL))
+                    seeds.put(phi.def(), intersect(range(phi.def()), seed));
+            }
+        }
+        if (seeds.isEmpty()) return;
+        Map<Local, Range> caps = new HashMap<>(ranges);
+        ranges.putAll(seeds);
+        for (int round = 0; round < 32; round++) {
+            boolean changed = false;
+            for (Inst inst : work) {
+                Local dest = inst.def();
+                if (round == 0 && seeds.containsKey(dest)) continue;
+                Range old = range(dest);
+                Range cap = caps.getOrDefault(dest, FULL);
+                Range next = intersect(cap, transfer(inst));
+                if (seeds.containsKey(dest)) {
+                    next = union(old, next);
+                    if (round >= 24 && !next.equals(old)) next = cap;
+                }
+                if (!next.equals(old)) {
+                    ranges.put(dest, next);
+                    changed = true;
+                }
+            }
+            if (round > 0 && !changed) return;
+        }
+        // A budget cutoff is never a proof.
+        ranges.clear();
+        ranges.putAll(caps);
+    }
+
+    private static Range union(Range a, Range b) {
+        return new Range(Math.min(a.lo, b.lo), Math.max(a.hi, b.hi));
     }
 
     private void modularFloors(BasicBlock block, BasicBlock pre, BasicBlock latch,

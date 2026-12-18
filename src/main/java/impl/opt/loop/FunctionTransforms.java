@@ -1,6 +1,7 @@
 package impl.opt.loop;
 
 import impl.ir.BasicBlock;
+import impl.ir.CfgAnalysis;
 import impl.ir.Inst;
 import impl.ir.IrFunction;
 import impl.ir.IrModule;
@@ -118,7 +119,36 @@ final class FunctionTransforms {
         }
     }
 
+    // A discarded last call can replace a constant return only when every
+    // normal exit agrees. Follow jumps through empty return blocks only.
+    private static void constantTails(IrFunction fn, Map<BasicBlock, Tail> tails) {
+        Operand result = null;
+        for (BasicBlock b : fn.blocks()) {
+            if (!(b.terminator() instanceof Inst.Ret ret)) continue;
+            if (!(ret.value() instanceof Operand.IntConst c) || result != null && !result.equals(c)) return;
+            result = c;
+        }
+        if (result == null) return;
+        var blocks = fn.blockMap();
+        for (BasicBlock b : fn.blocks()) {
+            int index = b.instructions().size() - 2;
+            if (index < 0 || !(b.instructions().get(index) instanceof Inst.Call call)
+                    || !call.callee().equals(fn.name()) || !matches(call, fn)) continue;
+            BasicBlock end = b;
+            for (int n = 0; n < fn.blocks().size() && end.terminator() instanceof Inst.Jump j; n++) {
+                end = blocks.get(j.targetLabel());
+                if (end.instructions().size() != 1) break;
+            }
+            if ((end == b || end.instructions().size() == 1) && end.terminator() instanceof Inst.Ret)
+                tails.put(b, new Tail(call, null));
+        }
+    }
+
     static void eliminateTailCalls(IrFunction fn) {
+        eliminateTailCalls(fn, false);
+    }
+
+    static void eliminateTailCalls(IrFunction fn, boolean partial) {
         splitTailReturns(fn);
         Map<BasicBlock, Tail> tails = new HashMap<>();
         Set<Operand> tailResults = new HashSet<>();
@@ -135,7 +165,13 @@ final class FunctionTransforms {
             tails.put(block, tail);
             tailResults.add(tail.call().def());
         }
-        if (tails.isEmpty()) return;
+        if (partial && tails.isEmpty()) {
+            constantTails(fn, tails);
+            for (Tail tail : tails.values()) {
+                if (tail.call().def() != null) tailResults.add(tail.call().def());
+            }
+        }
+        if (tails.isEmpty() || !fn.entryBlock().phis().isEmpty()) return;
 
         Map<Operand, Operand> bases = new HashMap<>();
         List<Inst.Alloca> slots = new ArrayList<>();
@@ -156,7 +192,12 @@ final class FunctionTransforms {
                 }
             }
         }
-        if (recursive != tails.size()) return;
+        if (!partial && recursive != tails.size()) return;
+        // For a tiny pair of recursive calls, inlining both base tests is
+        // cheaper at -O0 than spilling two nested accumulator loops.
+        if (partial && accOp != null && recursive == 2 && slots.isEmpty()
+                && fn.blocks().stream().mapToInt(b -> b.instructions().size()).sum() <= 18
+                && new NaturalLoops(fn).smallForInlining()) return;
         // Only external roots are safe across frame reuse. Unknown pointer provenance
         // (including a phi that might select an address in this frame) is unsafe.
         if (!slots.isEmpty()) {
@@ -228,6 +269,7 @@ final class FunctionTransforms {
         header.instructions().addAll(0, phis);
         if (accumulator != null) header.addPhi(accumulator);
         fn.blocks().add(0, entry);
+        if (partial) CfgAnalysis.normalizeAndPruneUnreachable(fn);
     }
 
     private static boolean expectedTailUse(Tail tail, Inst user, Operand value) {
@@ -284,6 +326,31 @@ final class FunctionTransforms {
             long returns = fn.blocks().stream().filter(b -> b.terminator() instanceof Inst.Ret).count();
             if (returns > 0) eligible.put(fn.name(), new Callee(fn, size, stackBytes, returns > 1));
         }
+    }
+
+    static void inlineSelf(IrFunction fn) {
+        int size = 0, calls = 0, returns = 0;
+        for (BasicBlock b : fn.blocks()) {
+            size += b.instructions().size();
+            if (size > 35) return;
+            if (b.terminator() instanceof Inst.Ret) returns++;
+            for (Inst inst : b.instructions()) {
+                if (inst instanceof Inst.Alloca) return;
+                if (inst instanceof Inst.Call c && c.callee().equals(fn.name())) calls++;
+            }
+        }
+        if (returns == 0 || calls == 0 || calls > 2 || size + calls * (size + 1) > 140
+                || !new NaturalLoops(fn).smallForInlining()) return;
+
+        // splice mutates both the source block and its successors. Keep an
+        // independent snapshot so the second call never sees the first clone.
+        IrFunction snapshot = new IrFunction(fn.name(), fn.returnType(), fn.parameters());
+        for (BasicBlock b : fn.blocks()) {
+            BasicBlock copy = new BasicBlock(b.label());
+            for (Inst inst : b.instructions()) copy.add(inst.copyWith(inst.def(), v -> v, s -> s));
+            snapshot.blocks().add(copy);
+        }
+        inlineCalls(fn, new long[]{size, 0}, Map.of(fn.name(), new Callee(snapshot, size, 0, returns > 1)));
     }
 
     private static boolean hasStructSignature(IrFunction fn) {

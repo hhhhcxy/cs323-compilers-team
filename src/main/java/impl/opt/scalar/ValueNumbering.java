@@ -113,10 +113,13 @@ final class ValueNumbering {
         } else if (inst instanceof Inst.ICmp cmp) {
             canonicalize(cmp);
             if (cmp.left().equals(cmp.right())) {
-                replacement = Operand.i1(switch (cmp.pred()) {
+                boolean value = switch (cmp.pred()) {
                     case EQ, SLE, SGE, ULE, UGE -> true;
                     default -> false;
-                });
+                };
+                replacement = cmp.def().type() instanceof IrType.Vector v
+                        ? new Operand.ConstVector(v, java.util.Collections.nCopies(v.lanes(), Operand.i1(value)))
+                        : Operand.i1(value);
             } else if (cmp.left() instanceof IntConst a && cmp.right() instanceof IntConst b) {
                 replacement = ConstantFolding.compare(cmp.pred(), a, b);
             } else if (cmp.right() instanceof IntConst c) {

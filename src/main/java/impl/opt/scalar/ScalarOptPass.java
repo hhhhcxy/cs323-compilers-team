@@ -70,7 +70,7 @@ public final class ScalarOptPass implements OptimizationPass {
 
     private static boolean removable(Inst inst) {
         if (inst.def() == null) return false;
-        if (inst instanceof Inst.Call) return ConstantFolding.isPow(inst);
+        if (inst instanceof Inst.Call call) return call.isPureIntrinsic() || ConstantFolding.isPow(inst);
         return !(inst instanceof Inst.Binary b) || safeBinary(b);
     }
 

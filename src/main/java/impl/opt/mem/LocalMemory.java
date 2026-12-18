@@ -129,7 +129,8 @@ final class LocalMemory {
                 Location loc = location(store.address(), store.value().type());
                 if (loc == null) return new Writes(List.of(), List.of(), true);
                 stores.add(loc);
-            } else if (inst instanceof Inst.Call call && !MemoryOptPass.RUNTIME.contains(call.callee())) {
+            } else if (inst instanceof Inst.Call call && !call.isPureIntrinsic()
+                    && !MemoryOptPass.RUNTIME.contains(call.callee())) {
                 CallAccess access = callAccess(call);
                 if (access.unknown()) return new Writes(List.of(), List.of(), true);
                 if (access.writesMemory()) calls.add(access);
@@ -180,7 +181,7 @@ final class LocalMemory {
         dead.clear();
         for (Inst inst : block.instructions()) {
             inst.replaceUses(replacements::resolve);
-            if (inst instanceof Inst.Call call) {
+            if (inst instanceof Inst.Call call && !call.isPureIntrinsic()) {
                 invalidateCall(call);
             } else if (inst instanceof Inst.Load load) {
                 read(load);
@@ -196,7 +197,7 @@ final class LocalMemory {
             for (Inst inst : block.instructions()) {
                 if (inst instanceof Inst.Store store) {
                     markEscaped(store.value());
-                } else if (inst instanceof Inst.Call call) {
+                } else if (inst instanceof Inst.Call call && !call.isPureIntrinsic()) {
                     CallEffects effect = effects.get(call.callee());
                     if (!MemoryOptPass.RUNTIME.contains(call.callee()) && !call.callee().equals("@memset")
                             && (effect == null || effect.unknownExternal())) {

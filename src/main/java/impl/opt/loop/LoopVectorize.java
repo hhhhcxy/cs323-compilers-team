@@ -14,39 +14,67 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.IntUnaryOperator;
 
 final class LoopVectorize {
     private static final IrType I1 = IrType.I1.INSTANCE;
     private static final IrType I32 = IrType.I32.INSTANCE;
     private static final IrType I64 = IrType.I64.INSTANCE;
     // Logical lanes, independent of the target ISA. Memory alignment stays at 4 bytes.
-    private static final int LOG_WIDTH = 4;
-    private static final int WIDTH = 1 << LOG_WIDTH;
-    private static final IrType.Vector V32 = new IrType.Vector(WIDTH, I32);
-    private static final IrType.Vector V1 = new IrType.Vector(WIDTH, I1);
-    private static final Operand ZERO = new Operand.ZeroInit(V32);
+    private static final int WIDTH = 16;
 
-    private record Address(Operand base, IrType type, List<Operand> prefix, int offset) {}
+    // The final subscript is iv +/- invariant + offset. A null invariant means zero.
+    private record Shift(Operand invariant, boolean subtract) {}
+    private static final Shift NONE = new Shift(null, false);
+    private record Address(Operand base, IrType type, List<Operand> prefix,
+                           Shift shift, int offset, int fields) {}
+    private record Field(Address address, int index) {}
     private record Access(Operand pointer, Address address, boolean write) {}
     private record InvariantRead(Operand index, int storeOffset) {}
     private record IndexOffset(Operand base, int offset) {}
     private record ElementPath(Operand base, IrType type, List<Operand> indices) {}
     private record Reduction(Inst.Phi phi, Inst update, BinOp operation, CmpPred minMax) {}
 
+    private record Plan(UnitCounter counter, int step, List<Reduction> reductions,
+                        Set<Inst> skip, Map<Inst, Field> memory, Map<Inst, CmpPred> extrema,
+                        boolean vectorIv, boolean twice) {}
+
     private LoopVectorize() {}
+
+    private static UnitCounter descending(BasicBlock pre, BasicBlock body, Map<Operand, Inst> defs) {
+        if (!(body.terminator() instanceof Inst.Branch br) || !br.trueLabel().equals(body.label())
+                || !(defs.get(br.condition()) instanceof Inst.ICmp cmp)) return null;
+        for (Inst.Phi phi : body.phis()) {
+            Operand start = phi.valueFrom(pre.label()), back = phi.valueFrom(body.label());
+            if (phi.def().type() != I32 || start == null || start instanceof Operand.Undef || defs.containsKey(start)
+                    || !(defs.get(back) instanceof Inst.Binary next) || Unroll.constStep(next, phi.def()) != -1)
+                continue;
+            boolean left = cmp.left().equals(back);
+            if (!left && !cmp.right().equals(back)) continue;
+            Operand bound = left ? cmp.right() : cmp.left();
+            CmpPred pred = left ? cmp.pred() : cmp.pred().swapOperands();
+            if (!defs.containsKey(bound) && !(bound instanceof Operand.Undef)
+                    && (pred == CmpPred.SGT || pred == CmpPred.SGE || pred == CmpPred.NE))
+                return new UnitCounter(phi, start, bound, next, cmp, pred);
+        }
+        return null;
+    }
 
     static boolean tryVectorize(IrFunction fn, BasicBlock pre, BasicBlock body, BasicBlock exit,
                                 Licm licm, Map<String, IrModule.StructDef> structs) {
         if (body.instructions().size() > 80) return false;
         Map<Operand, Inst> defs = NaturalLoops.definitions(List.of(body));
         UnitCounter counter = NaturalLoops.unitCounter(body, pre, body, defs);
+        int step = counter == null ? -1 : 1;
+        if (step < 0) counter = descending(pre, body, defs);
         if (counter == null) return false;
-        if (Unroll.smallConstantTrips(counter.start(), counter.bound(), counter.predicate(), 1) > 0) return false;
+        if (Unroll.smallConstantTrips(counter.start(), counter.bound(), counter.predicate(), step) > 0) return false;
 
         Map<Operand, Set<Inst>> users = new HashMap<>();
         Set<Operand> escapes = new HashSet<>();
@@ -70,56 +98,87 @@ final class LoopVectorize {
         }
         if (!allowedEscapes.containsAll(escapes)) return false;
 
-        Map<Inst, Address> addresses = new HashMap<>();
+        Map<Inst, Field> memory = new LinkedHashMap<>();
         List<Access> accesses = new ArrayList<>();
         var geps = NaturalLoops.geps(fn);
+        Set<Inst> skip = new HashSet<>(List.of(counter.test(), body.terminator()));
+        Map<Inst, CmpPred> extrema = new HashMap<>();
         for (Inst inst : body.instructions()) {
+            if (inst instanceof Inst.Select select && select.def().type() == I32) {
+                CmpPred pred = NaturalLoops.minMax(select, select.trueValue(), defs);
+                if (pred != null) {
+                    extrema.put(inst, pred);
+                    if (users.get(select.condition()).size() == 1) skip.add(defs.get(select.condition()));
+                }
+            }
             Operand ptr;
+            IrType type;
             boolean write = inst instanceof Inst.Store;
-            if (inst instanceof Inst.Load load && load.def().type() == I32
-                    && (load.align() == 0 || load.align() >= 4)) ptr = load.address();
-            else if (inst instanceof Inst.Store store && store.value().type() == I32
-                    && (store.align() == 0 || store.align() >= 4)) ptr = store.address();
-            else if (inst instanceof Inst.Load || inst instanceof Inst.Store) return false;
-            else continue;
-            Address address = address(ptr, defs, geps, counter.iv().def(), structs);
-            if (write ? address == null
-                    : address == null && (defs.containsKey(ptr) || ptr instanceof Operand.Undef)) return false;
-            if (address != null) addresses.put(inst, address);
-            accesses.add(new Access(ptr, address, write));
+            if (inst instanceof Inst.Load load) {
+                if (load.align() != 0 && load.align() < 4) return false;
+                ptr = load.address();
+                type = load.def().type();
+            } else if (inst instanceof Inst.Store store) {
+                if (store.value().type() != I32 || store.align() != 0 && store.align() < 4) return false;
+                ptr = store.address();
+                type = I32;
+            } else continue;
+            if (!defs.containsKey(ptr)) {
+                if (write || type != I32 || ptr instanceof Operand.Undef) return false;
+                accesses.add(new Access(ptr, null, false));
+                continue;
+            }
+            Field field = address(ptr, type, defs, geps, counter.iv().def(), structs);
+            if (field == null || write && field.address().fields() != 1) return false;
+            accesses.add(new Access(ptr, field.address(), write));
+            if (type == I32) memory.put(inst, field);
+            else {
+                // A by-value struct argument can become one load with several extracts after inlining.
+                skip.add(inst);
+                for (Inst use : users.getOrDefault(inst.def(), Set.of())) {
+                    if (!(use instanceof Inst.ExtractValue ex) || ex.def().type() != I32
+                            || ex.index() < 0 || ex.index() >= field.address().fields()) return false;
+                    memory.put(use, new Field(field.address(), ex.index()));
+                }
+            }
         }
         Set<InvariantRead> invariantReads = new LinkedHashSet<>();
-        if (addresses.isEmpty() || !independent(fn, licm, accesses, geps, invariantReads)) return false;
+        Set<Shift> descendingReads = new LinkedHashSet<>();
+        if (memory.isEmpty() || !independent(fn, licm, accesses, geps, invariantReads, descendingReads, step))
+            return false;
 
-        Set<Inst> scalarOnly = new HashSet<>(List.of(counter.test(), body.terminator()));
-        for (Inst inst : addresses.keySet()) {
-            Operand ptr = inst instanceof Inst.Load load ? load.address() : ((Inst.Store) inst).address();
-            Inst.Gep gep = (Inst.Gep) defs.get(ptr);
-            for (Inst user : users.getOrDefault(ptr, Set.of())) {
-                if (!(user instanceof Inst.Load || user instanceof Inst.Store)) return false;
+        // Walk backwards so nested index expressions used only by GEPs disappear as a unit.
+        boolean vectorIv = false, expensive = false;
+        int cost = 0;
+        for (int i = body.instructions().size() - 1; i >= 0; i--) {
+            Inst inst = body.instructions().get(i);
+            if (inst instanceof Inst.Phi || skip.contains(inst)) continue;
+            if (inst instanceof Inst.Gep || inst instanceof Inst.Binary) {
+                boolean scalar = true;
+                for (Inst user : users.getOrDefault(inst.def(), Set.of())) {
+                    if (user == counter.iv() || skip.contains(user)) continue;
+                    if (inst instanceof Inst.Gep && memory.containsKey(user)) continue;
+                    scalar = false;
+                }
+                if (scalar && (inst instanceof Inst.Gep || !((Inst.Binary) inst).op().mayTrap())) {
+                    skip.add(inst);
+                    continue;
+                }
             }
-            scalarOnly.add(gep);
-        }
-        // Address arithmetic can be omitted when all of its users are scalar
-        // GEPs or the loop test. A shared ALU use still receives vector lanes.
-        Set<Inst> indexMath = new HashSet<>();
-        indexMath.add(counter.next());
-        for (Inst inst : scalarOnly) {
-            if (inst instanceof Inst.Gep gep
-                    && defs.get(gep.indices().get(gep.indices().size() - 1)) instanceof Inst.Binary index)
-                indexMath.add(index);
-        }
-        for (Inst index : indexMath)
-            if (users.getOrDefault(index.def(), Set.of()).stream()
-                    .allMatch(user -> user == counter.iv() || scalarOnly.contains(user))) scalarOnly.add(index);
-
-        boolean vectorIv = false;
-        for (Inst inst : body.instructions()) {
-            if (inst instanceof Inst.Phi || scalarOnly.contains(inst)) continue;
-            if (!supported(inst) || inst.uses().stream().anyMatch(Operand.Undef.class::isInstance)) return false;
+            if (!memory.containsKey(inst) && !supported(inst)
+                    || inst.uses().stream().anyMatch(Operand.Undef.class::isInstance)) return false;
+            if (inst instanceof Inst.Binary bin && bin.op().mayTrap()) {
+                long d = Math.abs(((Operand.IntConst) bin.right()).value());
+                expensive |= (d & (d - 1)) != 0;
+                cost += 3;
+            }
             vectorIv |= inst.uses().contains(counter.iv().def());
+            cost += memory.containsKey(inst) ? memory.get(inst).address().fields() : 1;
         }
-        emit(fn, pre, body, exit, counter, reductions, scalarOnly, addresses, invariantReads, vectorIv);
+        // Charge interleaved loads for their extra chunks and keep wide i64 products single.
+        Plan plan = new Plan(counter, step, reductions, skip, memory, extrema, vectorIv,
+                cost <= 13 && reductions.size() <= 2 && !expensive);
+        emit(fn, pre, body, exit, plan, invariantReads, descendingReads);
         return true;
     }
 
@@ -130,9 +189,18 @@ final class LoopVectorize {
         if (acc.type() != I32 || init == null || init instanceof Operand.Undef || defs.containsKey(init)
                 || update == null || !users.getOrDefault(update.def(), Set.of()).equals(Set.of(phi))) return null;
         Set<Inst> accUsers = users.getOrDefault(acc, Set.of());
-        if (update instanceof Inst.Binary bin && bin.op().isCommutative()
-                && (acc.equals(bin.left()) != acc.equals(bin.right())) && accUsers.equals(Set.of(bin)))
-            return new Reduction(phi, bin, bin.op(), null);
+        if (update instanceof Inst.Binary bin && bin.op().isCommutative()) {
+            // A field sum such as acc + p[i].x + p[i].y has multiple adds.
+            // Every link must use the preceding result exactly once, with no side users.
+            Operand link = acc;
+            while (users.getOrDefault(link, Set.of()).size() == 1) {
+                Inst user = users.get(link).iterator().next();
+                if (!(user instanceof Inst.Binary op) || op.op() != bin.op()
+                        || link.equals(op.left()) == link.equals(op.right())) break;
+                if (user == update) return new Reduction(phi, bin, bin.op(), null);
+                link = op.def();
+            }
+        }
         if (update instanceof Inst.Select select) {
             CmpPred pred = NaturalLoops.minMax(select, acc, defs);
             if (pred != null && accUsers.equals(Set.of(select, defs.get(select.condition())))
@@ -152,7 +220,7 @@ final class LoopVectorize {
                 case SHL, LSHR, ASHR -> bin.right() instanceof Operand.IntConst amount
                         && amount.value() >= 0 && amount.value() < 32;
                 case SDIV, SREM -> bin.right() instanceof Operand.IntConst c
-                        && c.value() >= 2 && c.value() <= (1L << 30) && (c.value() & (c.value() - 1)) == 0;
+                        && Math.abs(c.value()) >= 2 && c.value() != Integer.MIN_VALUE;
                 default -> false;
             };
         }
@@ -164,31 +232,61 @@ final class LoopVectorize {
         return inst instanceof Inst.Load || inst instanceof Inst.Store;
     }
 
-    private static Address address(Operand ptr, Map<Operand, Inst> defs, Map<Operand, Inst.Gep> geps, Operand iv,
-                                   Map<String, IrModule.StructDef> structs) {
-        if (!(defs.get(ptr) instanceof Inst.Gep gep) || gep.indices().isEmpty()
-                || defs.containsKey(gep.basePtr()) || gep.basePtr() instanceof Operand.Undef
-                || !NaturalLoops.isI32Element(gep, structs)) return null;
+    private static Field address(Operand ptr, IrType loaded, Map<Operand, Inst> defs,
+                                 Map<Operand, Inst.Gep> geps, Operand iv, Map<String, IrModule.StructDef> structs) {
+        if (!(defs.get(ptr) instanceof Inst.Gep gep) || gep.indices().isEmpty()) return null;
         ElementPath path = elementPath(gep, geps);
+        if (defs.containsKey(path.base()) || path.base() instanceof Operand.Undef) return null;
         List<Operand> indices = path.indices();
-        int last = indices.size() - 1;
+        int last = indices.size() - 1, fields = 1, field = 0;
+        IrType type = path.type();
+        for (int d = 1; d <= last; d++) {
+            if (type instanceof IrType.Array array) type = array.element();
+            else if (type instanceof IrType.Struct struct && indices.get(d) instanceof Operand.IntConst c) {
+                var def = structs.get(struct.name());
+                if (def == null || c.value() < 0 || c.value() >= def.fields().size()) return null;
+                if (d == last && loaded == I32) {
+                    field = c.asI32();
+                    last--;
+                    break;
+                }
+                type = def.fields().get(c.asI32());
+            } else return null;
+        }
+        if (type instanceof IrType.Struct struct) {
+            var def = structs.get(struct.name());
+            if (def == null || (loaded == I32 ? last == indices.size() - 1 : !type.equals(loaded))) return null;
+            fields = def.fields().size();
+            if ((fields != 2 && fields != 4) || field < 0 || field >= fields
+                    || def.fields().stream().anyMatch(t -> t != I32)) return null;
+        } else if (type != I32 || loaded != I32) return null;
         List<Operand> prefix = indices.subList(0, last);
         for (Operand index : prefix)
             if (defs.containsKey(index) || index instanceof Operand.Undef) return null;
         Operand index = indices.get(last);
         if (index.type() != I32) return null;
-        int offset = 0;
-        if (!index.equals(iv)) {
-            if (!(defs.get(index) instanceof Inst.Binary bin)) return null;
-            if (bin.left().equals(iv) && bin.right() instanceof Operand.IntConst c) {
-                if (bin.op() == BinOp.ADD) offset = c.asI32();
-                else if (bin.op() == BinOp.SUB) offset = -c.asI32();
-                else return null;
-            } else if (bin.op() == BinOp.ADD && bin.right().equals(iv) && bin.left() instanceof Operand.IntConst c) {
-                offset = c.asI32();
-            } else return null;
+        long offset = 0;
+        Shift shift = NONE;
+        while (!index.equals(iv)) {
+            if (!(defs.get(index) instanceof Inst.Binary bin)
+                    || bin.op() != BinOp.ADD && bin.op() != BinOp.SUB) return null;
+            boolean subtract = bin.op() == BinOp.SUB;
+            Operand term = bin.right();
+            index = bin.left();
+            if (!subtract && !defs.containsKey(index)) {
+                index = term;
+                term = bin.left();
+            }
+            if (term instanceof Operand.IntConst c) {
+                offset += subtract ? -c.value() : c.value();
+                if (offset < Integer.MIN_VALUE || offset > Integer.MAX_VALUE) return null;
+            } else {
+                if (shift != NONE || term instanceof Operand.Undef || defs.containsKey(term) || fields != 1)
+                    return null;
+                shift = new Shift(term, subtract);
+            }
         }
-        return new Address(path.base(), path.type(), prefix, offset);
+        return new Field(new Address(path.base(), path.type(), prefix, shift, (int) offset, fields), field);
     }
 
     private static ElementPath elementPath(Inst.Gep gep, Map<Operand, Inst.Gep> geps) {
@@ -202,7 +300,7 @@ final class LoopVectorize {
             IrType element = parent.baseType();
             for (int d = 1; d < parent.indices().size() && element instanceof IrType.Array array; d++)
                 element = array.element();
-            if (!type.equals(element) || !(type instanceof IrType.Array)) break;
+            if (!type.equals(element) || !(type instanceof IrType.Array || type instanceof IrType.Struct)) break;
             List<Operand> merged = new ArrayList<>(parent.indices());
             merged.addAll(indices.subList(1, indices.size()));
             indices = merged;
@@ -213,7 +311,8 @@ final class LoopVectorize {
     }
 
     private static boolean independent(IrFunction fn, Licm licm, List<Access> accesses,
-                                       Map<Operand, Inst.Gep> geps, Set<InvariantRead> invariantReads) {
+                                       Map<Operand, Inst.Gep> geps, Set<InvariantRead> invariantReads,
+                                       Set<Shift> descendingReads, int step) {
         if (accesses.stream().noneMatch(Access::write)) return true;
         var defs = NaturalLoops.definitions(fn.blocks());
         for (int i = 0; i < accesses.size(); i++) {
@@ -225,10 +324,12 @@ final class LoopVectorize {
                 // Check dependence across all lanes for accesses sharing a root.
                 if (NaturalLoops.distinctMemoryRoots(licm, geps, store.pointer(), other.pointer())) continue;
                 Address a = store.address(), b = other.address();
+                if (b != null && b.fields() > 1) return false;
                 if (a.equals(b) && (other.write() || j < i)) continue;
                 // Different stores on the same root invalidate the load-before-store proof.
                 if (other.write()) return false;
                 if (b == null) {
+                    if (a.shift() != NONE) return false;
                     Inst.Gep gep = geps.get(other.pointer());
                     if (gep == null || gep.indices().isEmpty()) return false;
                     ElementPath path = elementPath(gep, geps);
@@ -243,6 +344,15 @@ final class LoopVectorize {
                 }
                 if (!a.base().equals(b.base()) || !a.type().equals(b.type())
                         || a.prefix().size() != b.prefix().size()) return false;
+                if (!a.shift().equals(b.shift())) {
+                    // Descending load-before-store: read at or below the current index,
+                    // strictly below all earlier writes. Guard the shift sign and both endpoints.
+                    if (step > 0 || j >= i || !a.prefix().equals(b.prefix())
+                            || a.shift() != NONE || a.offset() != b.offset()) return false;
+                    descendingReads.add(b.shift());
+                    continue;
+                }
+                if (step < 0 && j < i && a.prefix().equals(b.prefix()) && b.offset() <= a.offset()) continue;
                 if (j < i && a.offset() == b.offset() && sameLaneOrDisjoint(a, b)) continue;
                 if (!disjointRows(a, b, defs)) return false;
             }
@@ -315,156 +425,27 @@ final class LoopVectorize {
                 : new IndexOffset(index, offset);
     }
 
-    // distance 0 enumerates lanes. A power of two pairs the halves of each reduction group.
-    private static Operand laneIndices(int distance) {
-        List<Operand.IntConst> indices = new ArrayList<>(WIDTH);
-        for (int i = 0; i < WIDTH; i++) indices.add(Operand.i32(i ^ distance));
-        return new Operand.ConstVector(V32, indices);
+    private static Local extend(IrFunction fn, BasicBlock pre, Operand value) {
+        Local wide = fn.freshReg(I64);
+        pre.insertBeforeTerminator(new Inst.Cast(wide, Inst.CastOp.SEXT, value));
+        return wide;
     }
 
-    private static Operand lanes(int value) {
-        return new Operand.ConstVector(V32, Collections.nCopies(WIDTH, Operand.i32(value)));
-    }
-
-    private static Local shuffle(IrFunction fn, BasicBlock block, Operand value, Operand mask) {
-        Local dest = fn.freshReg(value.type());
-        block.add(new Inst.ShuffleVector(dest, value, new Operand.Undef(value.type()), mask));
-        return dest;
-    }
-
-    private static Operand splat(IrFunction fn, BasicBlock pre, Operand value) {
-        IrType.Vector type = value.type() == I1 ? V1 : V32;
-        if (value instanceof Operand.IntConst c) return new Operand.ConstVector(type, Collections.nCopies(WIDTH, c));
-        Local lane = fn.freshReg(type);
-        pre.add(new Inst.InsertElement(lane, new Operand.Undef(type), value, Operand.i32(0)));
-        return shuffle(fn, pre, lane, ZERO);
-    }
-
-    private static void emit(IrFunction fn, BasicBlock pre, BasicBlock tail, BasicBlock exit,
-                             UnitCounter counter, List<Reduction> reductions, Set<Inst> scalarOnly,
-                             Map<Inst, Address> addresses, Set<InvariantRead> invariantReads, boolean vectorIv) {
-        BasicBlock vecPre = new BasicBlock(fn.freshLabel("vecPre"));
-        BasicBlock vecBody = new BasicBlock(fn.freshLabel("vecBody"));
-        BasicBlock vecExit = new BasicBlock(fn.freshLabel("vecExit"));
-        BasicBlock done = new BasicBlock(fn.freshLabel("vecDone"));
-        Local chunks = guard(fn, pre, vecPre, tail, counter, addresses.values(), invariantReads);
-
-        Local count = fn.freshReg(I64), iv = fn.freshReg(I32);
-        Map<Operand, Operand> values = new HashMap<>();
-        Map<Operand, Operand> splats = new HashMap<>();
-        Map<Reduction, Operand> initials = new HashMap<>();
-        Function<Operand, Operand> vector = value -> {
-            Operand mapped = values.get(value);
-            return mapped != null ? mapped : splats.computeIfAbsent(value, v -> splat(fn, vecPre, v));
-        };
-        Local laneIv = vectorIv ? fn.freshReg(V32) : null;
-        if (laneIv != null) values.put(counter.iv().def(), laneIv);
-        for (Reduction reduction : reductions) {
-            Operand init = reduction.phi().valueFrom(pre.label());
-            if (reduction.operation() == null) initials.put(reduction, vector.apply(init));
-            else {
-                int id = switch (reduction.operation()) {
-                    case MUL -> 1;
-                    case AND -> -1;
-                    default -> 0;
-                };
-                Local first = fn.freshReg(V32);
-                vecPre.add(new Inst.InsertElement(first, lanes(id), init, Operand.i32(0)));
-                initials.put(reduction, first);
-            }
-            values.put(reduction.phi().def(), fn.freshReg(V32));
-        }
-
-        Map<Address, Local> pointers = new HashMap<>();
-        for (Inst inst : tail.instructions()) {
-            if (inst instanceof Inst.Phi || scalarOnly.contains(inst)) continue;
-            Address address = addresses.get(inst);
-            Local ptr = address == null ? null
-                    : pointers.computeIfAbsent(address, a -> elementPointer(fn, vecPre, vecBody, iv, a));
-            if (inst instanceof Inst.Load load) {
-                if (ptr == null) {
-                    Local loaded = fn.freshReg(I32);
-                    vecPre.add(new Inst.Load(loaded, load.address(), load.align()));
-                    values.put(load.def(), splat(fn, vecPre, loaded));
-                } else {
-                    Local dest = fn.freshReg(V32);
-                    vecBody.add(new Inst.Load(dest, ptr, 4));
-                    values.put(load.def(), dest);
-                }
-            } else if (inst instanceof Inst.Store store) {
-                vecBody.add(new Inst.Store(vector.apply(store.value()), ptr, 4));
-            } else {
-                Local dest = fn.freshReg(inst.def().type() == I1 ? V1 : V32);
-                if (inst instanceof Inst.Cast cast)
-                    vecBody.add(new Inst.Select(dest, vector.apply(cast.source()), lanes(1), ZERO));
-                else if (inst instanceof Inst.Binary bin && (bin.op() == BinOp.SDIV || bin.op() == BinOp.SREM))
-                    emitDivision(fn, vecBody, dest, bin, vector.apply(bin.left()));
-                else vecBody.add(inst.copyWith(dest, vector, label -> label));
-                values.put(inst.def(), dest);
-            }
-        }
-
-        Local next = Unroll.binary(fn, vecBody, BinOp.ADD, iv, Operand.i32(WIDTH));
-        Local dec = Unroll.binary(fn, vecBody, BinOp.SUB, count, Operand.i64(1));
-        vecBody.addPhi(NaturalLoops.merge(count, chunks, vecPre, dec, vecBody));
-        vecBody.addPhi(NaturalLoops.merge(iv, counter.start(), vecPre, next, vecBody));
-        if (laneIv != null) {
-            Local first = Unroll.binary(fn, vecPre, BinOp.ADD, vector.apply(counter.start()), laneIndices(0));
-            Local advance = Unroll.binary(fn, vecBody, BinOp.ADD, laneIv, lanes(WIDTH));
-            vecBody.addPhi(NaturalLoops.merge(laneIv, first, vecPre, advance, vecBody));
-        }
-        Map<Operand, Operand> last = new HashMap<>();
-        last.put(counter.iv().def(), Unroll.binary(fn, vecExit, BinOp.SUB, next, Operand.i32(1)));
-        last.put(counter.next().def(), next);
-        counter.iv().incomings().add(new Inst.PhiIncoming(next, vecExit.label()));
-        for (Reduction reduction : reductions) {
-            Operand update = values.get(reduction.update().def());
-            Local acc = (Local) values.get(reduction.phi().def());
-            vecBody.addPhi(NaturalLoops.merge(acc, initials.get(reduction), vecPre, update, vecBody));
-            Local scalar = horizontal(fn, vecExit, reduction, update);
-            reduction.phi().incomings().add(new Inst.PhiIncoming(scalar, vecExit.label()));
-            last.put(reduction.update().def(), scalar);
-        }
-        vecPre.add(new Inst.Jump(vecBody.label()));
-        Local more = Unroll.compare(fn, vecBody, CmpPred.SGT, dec, Operand.i64(0));
-        vecBody.add(new Inst.Branch(more, vecBody.label(), vecExit.label()));
-        Local leftover = Unroll.compare(fn, vecExit, counter.predicate(), next, counter.bound());
-        vecExit.add(new Inst.Branch(leftover, tail.label(), done.label()));
-        NaturalLoops.mergeEscapes(fn, Set.of(tail.label()), tail, Map.of(), vecExit, last, done, exit);
-        ((Inst.Branch) tail.terminator()).setFalseLabel(done.label());
-        done.add(new Inst.Jump(exit.label()));
-        fn.blocks().addAll(List.of(vecPre, vecBody, vecExit, done));
-    }
-
-    private static void emitDivision(IrFunction fn, BasicBlock block, Local dest, Inst.Binary bin, Operand x) {
-        int divisor = ((Operand.IntConst) bin.right()).asI32();
-        int shift = Integer.numberOfTrailingZeros(divisor);
-        Local sign = Unroll.binary(fn, block, BinOp.ASHR, x, lanes(31));
-        Local bias = Unroll.binary(fn, block, BinOp.LSHR, sign, lanes(32 - shift));
-        Local adjusted = Unroll.binary(fn, block, BinOp.ADD, x, bias);
-        if (bin.op() == BinOp.SDIV) {
-            block.add(new Inst.Binary(dest, BinOp.ASHR, adjusted, lanes(shift)));
-        } else {
-            Local multiple = Unroll.binary(fn, block, BinOp.AND, adjusted, lanes(-divisor));
-            block.add(new Inst.Binary(dest, BinOp.SUB, x, multiple));
-        }
-    }
-
-    private static Local guard(IrFunction fn, BasicBlock pre, BasicBlock vecPre, BasicBlock tail,
-                               UnitCounter counter, Iterable<Address> addresses, Set<InvariantRead> invariantReads) {
-        Local start = fn.freshReg(I64), bound = fn.freshReg(I64);
-        pre.insertBeforeTerminator(new Inst.Cast(start, Inst.CastOp.SEXT, counter.start()));
-        pre.insertBeforeTerminator(new Inst.Cast(bound, Inst.CastOp.SEXT, counter.bound()));
-        Local trips = Unroll.binary(fn, pre, BinOp.SUB, bound, start);
-        boolean inclusive = counter.predicate() == CmpPred.SLE;
+    private static Operand guard(IrFunction fn, BasicBlock pre, BasicBlock dispatch, BasicBlock tail,
+                                 Plan plan, Set<InvariantRead> invariantReads, Set<Shift> descendingReads) {
+        UnitCounter counter = plan.counter();
+        boolean down = plan.step() < 0;
+        boolean inclusive = counter.predicate() == CmpPred.SLE || counter.predicate() == CmpPred.SGE;
+        Local start = extend(fn, pre, counter.start()), bound = extend(fn, pre, counter.bound());
+        Local trips = Unroll.binary(fn, pre, BinOp.SUB, down ? start : bound, down ? bound : start);
         if (inclusive) trips = Unroll.binary(fn, pre, BinOp.ADD, trips, Operand.i64(1));
-        // A broadcast load stays valid until the first store to its column.
+        // Stop before a broadcast address is overwritten. The scalar loop resumes there,
+        // even when the shortened trip count is a multiple of the vector width.
         for (InvariantRead read : invariantReads) {
-            Local column = fn.freshReg(I64);
-            pre.insertBeforeTerminator(new Inst.Cast(column, Inst.CastOp.SEXT, read.index()));
-            Local distance = Unroll.binary(fn, pre, BinOp.SUB, column, start);
+            Local column = extend(fn, pre, read.index());
             if (read.storeOffset() != 0)
-                distance = Unroll.binary(fn, pre, BinOp.SUB, distance, Operand.i64(read.storeOffset()));
+                column = Unroll.binary(fn, pre, BinOp.SUB, column, Operand.i64(read.storeOffset()));
+            Local distance = Unroll.binary(fn, pre, BinOp.SUB, down ? start : column, down ? column : start);
             Local afterStart = Unroll.compare(fn, pre, CmpPred.SGE, distance, Operand.i64(0));
             Local beforeEnd = Unroll.compare(fn, pre, CmpPred.SLT, distance, trips);
             Local limit = Unroll.binary(fn, pre, BinOp.AND, afterStart, beforeEnd);
@@ -472,63 +453,365 @@ final class LoopVectorize {
             pre.insertBeforeTerminator(new Inst.Select(safeTrips, limit, distance, trips));
             trips = safeTrips;
         }
-        Local enough = Unroll.compare(fn, pre, CmpPred.SGE, trips, Operand.i64(WIDTH));
+        Local enough = Unroll.compare(fn, pre, CmpPred.SGE, trips, Operand.i64(4));
         if (inclusive) {
-            Local finite = Unroll.compare(fn, pre, CmpPred.NE, counter.bound(), Operand.i32(Integer.MAX_VALUE));
+            int extreme = down ? Integer.MIN_VALUE : Integer.MAX_VALUE;
+            Local finite = Unroll.compare(fn, pre, CmpPred.NE, counter.bound(), Operand.i32(extreme));
             enough = Unroll.binary(fn, pre, BinOp.AND, enough, finite);
         }
-        int min = 0, max = 0;
-        for (Address address : addresses) {
-            min = Math.min(min, address.offset());
-            max = Math.max(max, address.offset());
+        // On the positive-trip path the endpoints are ordered. For an exclusive
+        // bound, move its one-element adjustment to the RHS of the comparison.
+        Map<Shift, int[]> ranges = new LinkedHashMap<>();
+        for (Field field : plan.memory().values()) {
+            Address a = field.address();
+            int[] range = ranges.computeIfAbsent(a.shift(), key -> new int[2]);
+            range[0] = Math.min(range[0], a.offset());
+            range[1] = Math.max(range[1], a.offset());
         }
-        if (min < 0) {
-            Local low = Unroll.compare(fn, pre, CmpPred.SGE, start, Operand.i64((long) Integer.MIN_VALUE - min));
-            enough = Unroll.binary(fn, pre, BinOp.AND, enough, low);
+        for (var entry : ranges.entrySet()) {
+            Shift shift = entry.getKey();
+            int min = entry.getValue()[0], max = entry.getValue()[1];
+            Operand low = down ? bound : start, high = down ? start : bound;
+            if (shift != NONE) {
+                Operand delta = extend(fn, pre, shift.invariant());
+                BinOp op = shift.subtract() ? BinOp.SUB : BinOp.ADD;
+                low = Unroll.binary(fn, pre, op, low, delta);
+                high = Unroll.binary(fn, pre, op, high, delta);
+                if (descendingReads.contains(shift)) {
+                    Local safe = Unroll.compare(fn, pre, shift.subtract() ? CmpPred.SGE : CmpPred.SLE,
+                            delta, Operand.i64(0));
+                    enough = Unroll.binary(fn, pre, BinOp.AND, enough, safe);
+                }
+            }
+            if (shift != NONE || min < 0) {
+                long floor = (long) Integer.MIN_VALUE - min - (down && !inclusive ? 1 : 0);
+                Local safe = Unroll.compare(fn, pre, CmpPred.SGE, low, Operand.i64(floor));
+                enough = Unroll.binary(fn, pre, BinOp.AND, enough, safe);
+            }
+            if (shift != NONE || max > 0) {
+                long ceiling = (long) Integer.MAX_VALUE - max + (!down && !inclusive ? 1 : 0);
+                Local safe = Unroll.compare(fn, pre, CmpPred.SLE, high, Operand.i64(ceiling));
+                enough = Unroll.binary(fn, pre, BinOp.AND, enough, safe);
+            }
         }
-        if (max > 0) {
-            Local high = Unroll.compare(fn, pre, CmpPred.SLE, bound,
-                    Operand.i64((long) Integer.MAX_VALUE - max + (inclusive ? 0 : 1)));
-            enough = Unroll.binary(fn, pre, BinOp.AND, enough, high);
-        }
-        Local chunks = Unroll.binary(fn, pre, BinOp.LSHR, trips, Operand.i64(LOG_WIDTH));
-        pre.setTerminator(new Inst.Branch(enough, vecPre.label(), tail.label()));
-        return chunks;
+        pre.setTerminator(new Inst.Branch(enough, dispatch.label(), tail.label()));
+        return trips;
     }
 
-    private static Local elementPointer(IrFunction fn, BasicBlock pre, BasicBlock block, Local iv, Address address) {
-        Operand index = address.offset() == 0 ? iv
-                : Unroll.binary(fn, block, BinOp.ADD, iv, Operand.i32(address.offset()));
-        List<Operand> indices = new ArrayList<>(address.prefix());
-        Local ptr = fn.freshReg(IrType.Ptr.INSTANCE);
-        if (indices.stream().anyMatch(i -> i instanceof Local)) {
-            // Only the last index varies. Compute the address of column zero once.
-            Local row = fn.freshReg(IrType.Ptr.INSTANCE);
-            indices.add(Operand.i32(0));
-            pre.add(new Inst.Gep(row, address.type(), address.base(), indices));
-            block.add(new Inst.Gep(ptr, I32, row, List.of(index)));
-        } else {
-            indices.add(index);
-            block.add(new Inst.Gep(ptr, address.type(), address.base(), indices));
-        }
-        return ptr;
-    }
-
-    private static Local horizontal(IrFunction fn, BasicBlock block, Reduction reduction, Operand value) {
-        for (int distance = WIDTH / 2; distance > 0; distance /= 2) {
-            Operand other = shuffle(fn, block, value, laneIndices(distance));
-            value = combine(fn, block, reduction, value, other);
-        }
-        Local scalar = fn.freshReg(I32);
-        block.add(new Inst.ExtractElement(scalar, value, Operand.i32(0)));
-        return scalar;
-    }
-
-    private static Local combine(IrFunction fn, BasicBlock block, Reduction reduction, Operand a, Operand b) {
-        if (reduction.operation() != null) return Unroll.binary(fn, block, reduction.operation(), a, b);
-        Local cmp = fn.freshReg(V1), result = fn.freshReg(V32);
-        block.add(new Inst.ICmp(cmp, reduction.minMax(), a, b));
-        block.add(new Inst.Select(result, cmp, a, b));
+    private static Local merge(IrFunction fn, BasicBlock join, Operand a, BasicBlock fromA,
+                               Operand b, BasicBlock fromB) {
+        Local result = fn.freshReg(a.type());
+        join.addPhi(NaturalLoops.merge(result, a, fromA, b, fromB));
         return result;
+    }
+
+    private static void emit(IrFunction fn, BasicBlock pre, BasicBlock tail, BasicBlock exit, Plan plan,
+                             Set<InvariantRead> invariantReads, Set<Shift> descendingReads) {
+        UnitCounter counter = plan.counter();
+        BasicBlock check = new BasicBlock(fn.freshLabel("vecCheck"));
+        Operand trips = guard(fn, pre, check, tail, plan, invariantReads, descendingReads);
+        Operand current = counter.start();
+        Map<Reduction, Operand> scalars = new HashMap<>();
+        for (Reduction r : plan.reductions()) scalars.put(r, r.phi().valueFrom(pre.label()));
+
+        // The next block starts at the original IV plus the number of trips
+        // rounded down to this width. No loop-carried IV is needed between stages.
+        Local count = fn.freshReg(I32);
+        check.add(new Inst.Cast(count, Inst.CastOp.TRUNC, trips));
+        int chunk = plan.twice() ? WIDTH * 2 : WIDTH;
+        for (int size = chunk; size >= 4; size /= 2) {
+            boolean main = size == chunk;
+            int width = Math.min(size, WIDTH);
+            BasicBlock body = new BasicBlock(fn.freshLabel(main ? "vecBody" : "vec" + width));
+            BasicBlock setup = main ? new BasicBlock(fn.freshLabel("vecPre")) : body;
+            BasicBlock finish = main ? new BasicBlock(fn.freshLabel("vecReduce")) : body;
+            BasicBlock join = new BasicBlock(fn.freshLabel("vecJoin"));
+            fn.blocks().add(check);
+            if (main) fn.blocks().add(setup);
+            fn.blocks().add(body);
+            if (main) fn.blocks().add(finish);
+
+            Operand bits = Unroll.binary(fn, check, BinOp.AND, count, Operand.i32(main ? -size : size));
+            Operand take = Unroll.compare(fn, check, CmpPred.NE, bits, Operand.i32(0));
+            Operand span = main ? bits : Unroll.binary(fn, check, BinOp.AND, count, Operand.i32(-size));
+            Operand end = Unroll.binary(fn, check, plan.step() > 0 ? BinOp.ADD : BinOp.SUB, counter.start(), span);
+            check.add(new Inst.Branch(take, setup.label(), join.label()));
+            Operand iv = main ? fn.freshReg(I32) : current;
+            Emitter emitter = new Emitter(fn, plan, setup, body, width);
+            Map<Reduction, Operand> results = new HashMap<>();
+            for (int part = 0; part < size / width; part++) {
+                int offset = plan.step() * part * width - (plan.step() < 0 ? width - 1 : 0);
+                Operand first = offset == 0 ? iv : Unroll.binary(fn, body, BinOp.ADD, iv, Operand.i32(offset));
+                Map<Operand, Operand> values = new HashMap<>();
+                Map<Reduction, Operand> initials = new HashMap<>();
+                for (Reduction r : plan.reductions()) {
+                    // Fold the old scalar into exactly one accumulator. Arithmetic
+                    // epilogues combine after the reduction to avoid inserting a lane.
+                    boolean seed = part == 0 && (main || r.minMax() != null);
+                    Operand initial = emitter.initial(r, seed ? scalars.get(r) : null);
+                    values.put(r.phi().def(), main ? fn.freshReg(emitter.v32) : initial);
+                    initials.put(r, initial);
+                }
+                emitter.emitBody(tail, first, values);
+                for (Reduction r : plan.reductions()) {
+                    Operand update = values.get(r.update().def());
+                    if (main) body.addPhi(NaturalLoops.merge((Local) values.get(r.phi().def()),
+                            initials.get(r), setup, update, body));
+                    if (part > 0) update = emitter.combine(finish, r, results.get(r), update);
+                    results.put(r, update);
+                }
+            }
+            if (main) {
+                Local next = Unroll.binary(fn, body, BinOp.ADD, iv, Operand.i32(plan.step() * size));
+                setup.add(new Inst.Jump(body.label()));
+                body.addPhi(NaturalLoops.merge((Local) iv, current, setup, next, body));
+                Local more = Unroll.compare(fn, body, CmpPred.NE, next, end);
+                body.add(new Inst.Branch(more, body.label(), finish.label()));
+            }
+            current = end;
+            for (Reduction r : plan.reductions()) {
+                Operand scalar = emitter.horizontal(finish, r, results.get(r));
+                if (!main && r.operation() != null)
+                    scalar = Unroll.binary(fn, finish, r.operation(), scalars.get(r), scalar);
+                scalars.put(r, merge(fn, join, scalars.get(r), check, scalar, finish));
+            }
+            finish.add(new Inst.Jump(join.label()));
+            check = join;
+        }
+
+        BasicBlock done = new BasicBlock(fn.freshLabel("vecDone"));
+        Map<Operand, Operand> last = new HashMap<>();
+        last.put(counter.iv().def(), Unroll.binary(fn, check, BinOp.SUB, current, Operand.i32(plan.step())));
+        last.put(counter.next().def(), current);
+        counter.iv().incomings().add(new Inst.PhiIncoming(current, check.label()));
+        for (Reduction r : plan.reductions()) {
+            r.phi().incomings().add(new Inst.PhiIncoming(scalars.get(r), check.label()));
+            last.put(r.update().def(), scalars.get(r));
+        }
+        Local leftover = Unroll.compare(fn, check, counter.predicate(), current, counter.bound());
+        check.add(new Inst.Branch(leftover, tail.label(), done.label()));
+        NaturalLoops.mergeEscapes(fn, Set.of(tail.label()), tail, Map.of(), check, last, done, exit);
+        ((Inst.Branch) tail.terminator()).setFalseLabel(done.label());
+        done.add(new Inst.Jump(exit.label()));
+        fn.blocks().addAll(List.of(check, done));
+    }
+
+    private static final class Emitter {
+        private final IrFunction fn;
+        private final Plan plan;
+        private final BasicBlock setup, body;
+        private final int width;
+        private final IrType.Vector v32, v1;
+        private final Map<Operand, Operand> splats = new HashMap<>();
+        private final Map<Operand, Operand> broadcasts = new HashMap<>();
+
+        Emitter(IrFunction fn, Plan plan, BasicBlock setup, BasicBlock body, int width) {
+            this.fn = fn;
+            this.plan = plan;
+            this.setup = setup;
+            this.body = body;
+            this.width = width;
+            v32 = new IrType.Vector(width, I32);
+            v1 = new IrType.Vector(width, I1);
+        }
+
+        private Operand mask(IntUnaryOperator index) {
+            List<Operand.IntConst> indices = new ArrayList<>(width);
+            for (int i = 0; i < width; i++) indices.add(Operand.i32(index.applyAsInt(i)));
+            return new Operand.ConstVector(v32, indices);
+        }
+
+        private Operand lanes(int value) {
+            return new Operand.ConstVector(v32, Collections.nCopies(width, Operand.i32(value)));
+        }
+
+        private Local shuffle(BasicBlock block, Operand a, Operand b, Operand mask) {
+            Local result = fn.freshReg(a.type());
+            block.add(new Inst.ShuffleVector(result, a, b, mask));
+            return result;
+        }
+
+        private Operand splat(BasicBlock block, Operand value) {
+            IrType.Vector type = new IrType.Vector(width, value.type());
+            if (value instanceof Operand.IntConst c) return new Operand.ConstVector(type, Collections.nCopies(width, c));
+            Local lane = fn.freshReg(type);
+            block.add(new Inst.InsertElement(lane, new Operand.Undef(type), value, Operand.i32(0)));
+            return shuffle(block, lane, new Operand.Undef(type), new Operand.ZeroInit(v32));
+        }
+
+        private Operand broadcast(Operand value) {
+            return splats.computeIfAbsent(value, v -> splat(setup, v));
+        }
+
+        private Operand initial(Reduction r, Operand init) {
+            if (r.minMax() != null) {
+                if (init != null) return broadcast(init);
+                return lanes(r.minMax() == CmpPred.SLT ? Integer.MAX_VALUE : Integer.MIN_VALUE);
+            }
+            int id = switch (r.operation()) {
+                case MUL -> 1;
+                case AND -> -1;
+                default -> 0;
+            };
+            if (init == null || init.equals(Operand.i32(id))) return lanes(id);
+            Local first = fn.freshReg(v32);
+            setup.add(new Inst.InsertElement(first, lanes(id), init, Operand.i32(0)));
+            return first;
+        }
+
+        private Local intrinsic(BasicBlock block, IrType result, String op, Operand... args) {
+            Local dest = fn.freshReg(result);
+            block.add(new Inst.Call(dest, result, "@llvm." + op + ".v" + width + "i32", List.of(args)));
+            return dest;
+        }
+
+        private Operand minMax(BasicBlock block, CmpPred pred, Operand a, Operand b) {
+            return intrinsic(block, v32, pred == CmpPred.SLT ? "smin" : "smax", a, b);
+        }
+
+        private Operand combine(BasicBlock block, Reduction r, Operand a, Operand b) {
+            if (r.operation() != null) return Unroll.binary(fn, block, r.operation(), a, b);
+            return minMax(block, r.minMax(), a, b);
+        }
+
+        private Operand horizontal(BasicBlock block, Reduction r, Operand value) {
+            if (r.operation() != null)
+                return intrinsic(block, I32, "vector.reduce." + r.operation().llvm(), value);
+            for (int distance = width / 2; distance > 0; distance /= 2) {
+                int bit = distance;
+                Operand other = shuffle(block, value, new Operand.Undef(v32), mask(i -> i ^ bit));
+                value = minMax(block, r.minMax(), value, other);
+            }
+            Local result = fn.freshReg(I32);
+            block.add(new Inst.ExtractElement(result, value, Operand.i32(0)));
+            return result;
+        }
+
+        private void emitBody(BasicBlock tail, Operand first, Map<Operand, Operand> values) {
+            if (plan.vectorIv()) {
+                Operand lanes = Unroll.binary(fn, body, BinOp.ADD, splat(body, first), mask(i -> i));
+                values.put(plan.counter().iv().def(), lanes);
+            }
+            Map<Address, Local> pointers = new HashMap<>();
+            Map<Address, Operand[]> structs = new HashMap<>();
+            Map<Field, Operand> fields = new HashMap<>();
+            Function<Operand, Operand> vector = v ->
+                    values.containsKey(v) ? values.get(v) : broadcast(v);
+            for (Inst inst : tail.instructions()) {
+                if (inst instanceof Inst.Phi || plan.skip().contains(inst)) continue;
+                Field field = plan.memory().get(inst);
+                Operand dest;
+                if (field != null) {
+                    Address a = field.address();
+                    Local ptr = pointers.computeIfAbsent(a, key -> elementPointer(first, key));
+                    if (inst instanceof Inst.Store store) {
+                        body.add(new Inst.Store(vector.apply(store.value()), ptr, 4));
+                        continue;
+                    }
+                    if (a.fields() == 1) dest = load(ptr);
+                    else dest = fields.computeIfAbsent(field, f -> deinterleave(
+                            structs.computeIfAbsent(a, key -> loadStruct(ptr, key.fields())), f.index()));
+                } else if (inst instanceof Inst.Load load) {
+                    dest = broadcasts.computeIfAbsent(load.address(), ptr -> {
+                        Local scalar = fn.freshReg(I32);
+                        setup.add(new Inst.Load(scalar, ptr, load.align()));
+                        return broadcast(scalar);
+                    });
+                } else if (inst instanceof Inst.Select select && plan.extrema().containsKey(inst)) {
+                    dest = minMax(body, plan.extrema().get(inst), vector.apply(select.trueValue()),
+                            vector.apply(select.falseValue()));
+                } else if (inst instanceof Inst.Binary bin && bin.op().mayTrap()) {
+                    dest = division(bin, vector.apply(bin.left()));
+                } else {
+                    Local result = fn.freshReg(inst.def().type() == I1 ? v1 : v32);
+                    if (inst instanceof Inst.Cast cast)
+                        body.add(new Inst.Select(result, vector.apply(cast.source()), lanes(1), lanes(0)));
+                    else body.add(inst.copyWith(result, vector, label -> label));
+                    dest = result;
+                }
+                values.put(inst.def(), dest);
+            }
+        }
+
+        private Local elementPointer(Operand iv, Address address) {
+            Operand index = iv;
+            Shift shift = address.shift();
+            if (shift != NONE)
+                index = Unroll.binary(fn, body, shift.subtract() ? BinOp.SUB : BinOp.ADD, index, shift.invariant());
+            if (address.offset() != 0)
+                index = Unroll.binary(fn, body, BinOp.ADD, index, Operand.i32(address.offset()));
+            List<Operand> indices = new ArrayList<>(address.prefix());
+            Local ptr = fn.freshReg(IrType.Ptr.INSTANCE);
+            if (address.fields() == 1 && indices.stream().anyMatch(i -> i instanceof Local)) {
+                Local row = fn.freshReg(IrType.Ptr.INSTANCE);
+                indices.add(Operand.i32(0));
+                setup.add(new Inst.Gep(row, address.type(), address.base(), indices));
+                body.add(new Inst.Gep(ptr, I32, row, List.of(index)));
+            } else {
+                indices.add(index);
+                body.add(new Inst.Gep(ptr, address.type(), address.base(), indices));
+            }
+            return ptr;
+        }
+
+        private Local load(Operand ptr) {
+            Local result = fn.freshReg(v32);
+            body.add(new Inst.Load(result, ptr, 4));
+            return result;
+        }
+
+        private Operand[] loadStruct(Local ptr, int count) {
+            Operand[] chunks = new Operand[count];
+            chunks[0] = load(ptr);
+            for (int i = 1; i < count; i++) {
+                Local next = fn.freshReg(IrType.Ptr.INSTANCE);
+                body.add(new Inst.Gep(next, I32, ptr, List.of(Operand.i32(i * width))));
+                chunks[i] = load(next);
+            }
+            return chunks;
+        }
+
+        private Operand deinterleave(Operand[] chunks, int field) {
+            Operand parity = mask(i -> 2 * i + (field & 1));
+            Operand lo = shuffle(body, chunks[0], chunks[1], parity);
+            if (chunks.length == 2) return lo;
+            Operand hi = shuffle(body, chunks[2], chunks[3], parity);
+            return shuffle(body, lo, hi, mask(i -> 2 * i + (field >> 1)));
+        }
+
+        private Operand division(Inst.Binary bin, Operand x) {
+            int divisor = ((Operand.IntConst) bin.right()).asI32();
+            long ad = Math.abs((long) divisor);
+            int k = 63 - Long.numberOfLeadingZeros(ad);
+            Operand quotient;
+            if ((ad & (ad - 1)) == 0) {
+                Local sign = Unroll.binary(fn, body, BinOp.ASHR, x, lanes(31));
+                Local bias = Unroll.binary(fn, body, BinOp.LSHR, sign, lanes(32 - k));
+                Local adjusted = Unroll.binary(fn, body, BinOp.ADD, x, bias);
+                if (bin.op() == BinOp.SREM) {
+                    Local multiple = Unroll.binary(fn, body, BinOp.AND, adjusted, lanes((int) -ad));
+                    return Unroll.binary(fn, body, BinOp.SUB, x, multiple);
+                }
+                quotient = Unroll.binary(fn, body, BinOp.ASHR, adjusted, lanes(k));
+            } else {
+                // 2^p < M*ad < 2^p+ad and |x|*ad < 2^p. The reciprocal error
+                // is below 1/ad, with negative exact multiples rounded down by one.
+                int p = 32 + k;
+                long m = ((1L << p) + ad - 1) / ad;
+                Local wide = fn.freshReg(new IrType.Vector(width, I64));
+                body.add(new Inst.Cast(wide, Inst.CastOp.SEXT, x));
+                Local product = Unroll.binary(fn, body, BinOp.MUL, wide, broadcast(Operand.i64(m)));
+                Local shifted = Unroll.binary(fn, body, BinOp.ASHR, product, broadcast(Operand.i64(p)));
+                Local narrow = fn.freshReg(v32);
+                body.add(new Inst.Cast(narrow, Inst.CastOp.TRUNC, shifted));
+                Local sign = Unroll.binary(fn, body, BinOp.LSHR, x, lanes(31));
+                quotient = Unroll.binary(fn, body, BinOp.ADD, narrow, sign);
+                if (bin.op() == BinOp.SREM) {
+                    Local multiple = Unroll.binary(fn, body, BinOp.MUL, quotient, lanes((int) ad));
+                    return Unroll.binary(fn, body, BinOp.SUB, x, multiple);
+                }
+            }
+            return divisor > 0 ? quotient : Unroll.binary(fn, body, BinOp.SUB, lanes(0), quotient);
+        }
     }
 }
