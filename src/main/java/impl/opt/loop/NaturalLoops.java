@@ -270,7 +270,8 @@ final class NaturalLoops {
             int before = fn.blocks().size();
             BasicBlock exit = blocks.get(br.falseLabel());
             normalizeReduction(head);
-            if (LoopVectorize.tryVectorize(fn, pre, head, exit, licm, structs)) collapsed = true;
+            if (guarded.get(pre) == head && AdjacentScan.exchange(fn, pre, head)) collapsed = true;
+            else if (LoopVectorize.tryVectorize(fn, pre, head, exit, licm, structs)) collapsed = true;
             else if (ModularLoopOpt.tryExpand(fn, pre, head, exit)) collapsed = true;
             else {
                 // Complete unrolling still wins for small constant loops. Keep

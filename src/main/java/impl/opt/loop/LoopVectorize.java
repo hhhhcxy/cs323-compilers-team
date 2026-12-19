@@ -213,7 +213,7 @@ final class LoopVectorize {
         return null;
     }
 
-    private static boolean supported(Inst inst) {
+    static boolean supported(Inst inst) {
         if (inst instanceof Inst.Binary bin) {
             if (bin.def().type() == I1)
                 return bin.op() == BinOp.AND || bin.op() == BinOp.OR || bin.op() == BinOp.XOR;
@@ -613,7 +613,7 @@ final class LoopVectorize {
             Operand end = Unroll.binary(fn, check, plan.step() > 0 ? BinOp.ADD : BinOp.SUB, start, span);
             check.add(new Inst.Branch(take, setup.label(), join.label()));
             Operand iv = main ? fn.freshReg(I32) : current;
-            Emitter emitter = new Emitter(fn, plan, setup, body, width);
+            Emitter emitter = new Emitter(fn, setup, body, width);
             Map<Reduction, Operand> results = new HashMap<>();
             for (int part = 0; part < size / width; part++) {
                 int offset = plan.step() * part * width - (plan.step() < 0 ? width - 1 : 0);
@@ -628,7 +628,7 @@ final class LoopVectorize {
                     values.put(r.phi().def(), main ? fn.freshReg(emitter.v32) : initial);
                     initials.put(r, initial);
                 }
-                emitter.emitBody(tail, first, values);
+                emitter.emitBody(plan, tail, first, values);
                 for (Reduction r : plan.reductions()) {
                     Operand update = values.get(r.update().def());
                     if (main) body.addPhi(NaturalLoops.merge((Local) values.get(r.phi().def()),
@@ -685,18 +685,16 @@ final class LoopVectorize {
         fn.blocks().addAll(List.of(check, done));
     }
 
-    private static final class Emitter {
+    static final class Emitter {
         private final IrFunction fn;
-        private final Plan plan;
         private final BasicBlock setup, body;
         private final int width;
         private final IrType.Vector v32, v1;
         private final Map<Operand, Operand> splats = new HashMap<>();
         private final Map<Operand, Operand> broadcasts = new HashMap<>();
 
-        Emitter(IrFunction fn, Plan plan, BasicBlock setup, BasicBlock body, int width) {
+        Emitter(IrFunction fn, BasicBlock setup, BasicBlock body, int width) {
             this.fn = fn;
-            this.plan = plan;
             this.setup = setup;
             this.body = body;
             this.width = width;
@@ -704,7 +702,7 @@ final class LoopVectorize {
             v1 = new IrType.Vector(width, I1);
         }
 
-        private Operand mask(IntUnaryOperator index) {
+        Operand mask(IntUnaryOperator index) {
             List<Operand.IntConst> indices = new ArrayList<>(width);
             for (int i = 0; i < width; i++) indices.add(Operand.i32(index.applyAsInt(i)));
             return new Operand.ConstVector(v32, indices);
@@ -714,13 +712,13 @@ final class LoopVectorize {
             return new Operand.ConstVector(v32, Collections.nCopies(width, Operand.i32(value)));
         }
 
-        private Local shuffle(BasicBlock block, Operand a, Operand b, Operand mask) {
+        Local shuffle(BasicBlock block, Operand a, Operand b, Operand mask) {
             Local result = fn.freshReg(a.type());
             block.add(new Inst.ShuffleVector(result, a, b, mask));
             return result;
         }
 
-        private Operand splat(BasicBlock block, Operand value) {
+        Operand splat(BasicBlock block, Operand value) {
             IrType.Vector type = new IrType.Vector(width, value.type());
             if (value instanceof Operand.IntConst c) return new Operand.ConstVector(type, Collections.nCopies(width, c));
             Local lane = fn.freshReg(type);
@@ -728,7 +726,7 @@ final class LoopVectorize {
             return shuffle(block, lane, new Operand.Undef(type), new Operand.ZeroInit(v32));
         }
 
-        private Operand broadcast(Operand value) {
+        Operand broadcast(Operand value) {
             return splats.computeIfAbsent(value, v -> splat(setup, v));
         }
 
@@ -754,7 +752,7 @@ final class LoopVectorize {
             return dest;
         }
 
-        private Operand minMax(BasicBlock block, CmpPred pred, Operand a, Operand b) {
+        Operand minMax(BasicBlock block, CmpPred pred, Operand a, Operand b) {
             return intrinsic(block, v32, pred == CmpPred.SLT ? "smin" : "smax", a, b);
         }
 
@@ -776,7 +774,7 @@ final class LoopVectorize {
             return result;
         }
 
-        private void emitBody(BasicBlock tail, Operand first, Map<Operand, Operand> values) {
+        private void emitBody(Plan plan, BasicBlock tail, Operand first, Map<Operand, Operand> values) {
             if (plan.vectorIv()) {
                 Operand lanes = Unroll.binary(fn, body, BinOp.ADD, splat(body, first), mask(i -> i));
                 values.put(plan.counter().iv().def(), lanes);
@@ -874,7 +872,7 @@ final class LoopVectorize {
             return shuffle(body, lo, hi, mask(i -> 2 * i + (field >> 1)));
         }
 
-        private Operand division(Inst.Binary bin, Operand x) {
+        Operand division(Inst.Binary bin, Operand x) {
             int divisor = ((Operand.IntConst) bin.right()).asI32();
             long ad = Math.abs((long) divisor);
             if (ad == 1) {

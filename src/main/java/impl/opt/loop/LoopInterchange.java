@@ -76,6 +76,19 @@ final class LoopInterchange {
                 || !latch.instructions().contains(j.test())
                 || !matchesGuard(guard, k, NaturalLoops.definitions(fn.blocks()))) return false;
 
+        // Prefer interchange for all nests it already recognizes. The fallback
+        // retains the original order of nonlinear recurrences and epilogues.
+        if (interchange(fn, outerPre, head, latch, region, blocks, guarded, licm, structs, prefix,
+                guard, innerPre, body, join, nest, defs, j, k, outerBr)) return true;
+        return ColumnPack.tryPack(fn, outerPre, head, prefix, body, join, latch, j, k, defs,
+                guarded, licm, structs);
+    }
+
+    private static boolean interchange(IrFunction fn, BasicBlock outerPre, BasicBlock head, BasicBlock latch,
+            Set<String> region, Map<String, BasicBlock> blocks, Map<BasicBlock, BasicBlock> guarded,
+            Licm licm, Map<String, IrModule.StructDef> structs, List<BasicBlock> prefix,
+            BasicBlock guard, BasicBlock innerPre, BasicBlock body, BasicBlock join, Set<BasicBlock> nest,
+            Map<Operand, Inst> defs, UnitCounter j, UnitCounter k, Inst.Branch outerBr) {
         Map<Operand, Set<Inst>> users = new HashMap<>();
         Set<Operand> escapes = new HashSet<>();
         for (BasicBlock block : fn.blocks()) {
