@@ -1,0 +1,58 @@
+diff --git a/src/main/java/impl/opt/loop/ColumnPack.java b/src/main/java/impl/opt/loop/ColumnPack.java
+index 36c6699..d96babb 100644
+--- a/src/main/java/impl/opt/loop/ColumnPack.java
++++ b/src/main/java/impl/opt/loop/ColumnPack.java
+@@ -94,7 +94,11 @@ final class ColumnPack {
+                 if (i instanceof Inst.Store s) {
+                     for (Operand ptr : reads)
+                         if (!NaturalLoops.distinctMemoryRoots(licm, geps, ptr, s.address())) return false;
+-                } else if (!(i instanceof Inst.Load) && !Licm.pure(i)) return false;
++                } else if (!(i instanceof Inst.Load) && !Licm.pure(i)) {
++                    if (!(i instanceof Inst.Binary op) || op.op() != BinOp.SREM
++                            || defs.containsKey(op.right()) || op.right() instanceof Operand.Undef
++                            || op.right().type() != I32) return false;
++                }
+                 post.add(i);
+             }
+         }
+@@ -129,6 +133,12 @@ final class ColumnPack {
+         Operand limit = Unroll.binary(fn, pre, BinOp.SUB, Unroll.wide(fn, pre, j.bound()), Operand.i64(W));
+         Operand enough = Unroll.compare(fn, pre, CmpPred.SLT, Unroll.wide(fn, pre, j.start()), limit);
+         Operand nonempty = Unroll.compare(fn, pre, CmpPred.SLT, k.start(), k.bound());
++        for (Inst i : post) {
++            if (i instanceof Inst.Binary op && op.op() == BinOp.SREM && !Licm.pure(i)) {
++                Operand safe = Unroll.compare(fn, pre, CmpPred.SGT, op.right(), Operand.i32(0));
++                enough = Unroll.binary(fn, pre, BinOp.AND, enough, safe);
++            }
++        }
+         pre.setTerminator(new Inst.Branch(Unroll.binary(fn, pre, BinOp.AND, enough, nonempty),
+                 pack.label(), tail.label()));
+         Local col = fn.freshReg(I32), row = fn.freshReg(I32), sum = fn.freshReg(V);
+diff --git a/team-tests/p6/b01_edges.py b/team-tests/p6/b01_edges.py
+index 5baae9a..8df107c 100644
+--- a/team-tests/p6/b01_edges.py
++++ b/team-tests/p6/b01_edges.py
+@@ -1,5 +1,5 @@
+ """Differential probes for the new loop paths. Run from a scratch directory.
+-Usage: ANTLR_JAR=... python3 path/to/r7_edges.py candidate-build-dir
++Usage: ANTLR_JAR=... python3 path/to/b01_edges.py candidate-build-dir
+ """
+ import concurrent.futures, os, random, subprocess, sys
+ from pathlib import Path
+@@ -89,6 +89,16 @@ for name,update,post in [
+     if name=="offset": src=src.replace("int j=0;", "int j=3;").replace("int k=0;","int k=2;")
+     marker="!columnK" if name in ("alias","carry","write") else ("interchange" if name in ("min","idx","bool","offset") else "columnK")
+     tasks.append((name,src,data(),marker))
++
++# A runtime divisor may guard the whole pack only if it is loop-invariant.
++# Keep the checksum serial, including across the last partial group of columns.
++checksum = columns.replace("UPDATE", "s=s+a[k]*b[k][j];")
++dynamic = checksum.replace("int x=read();", "int x=read();int mod=read();")
++mod_inputs = [[n,m,41,d] for n in sizes for m in (0,1,33)
++              for d in (-2147483648,-97,-1,1,97,2147483647)]
++mod_inputs.append([0,1,41,0])  # No columns, so no remainder is evaluated.
++tasks.append(("dynamicMod", dynamic.replace("POST", "x=(x+s)%mod;"), mod_inputs, "columnK"))
++tasks.append(("varyingMod", checksum.replace("POST", "x=(x+s)%(j+1);"), data(), "!columnK"))
+ tasks=[(label,src,list(inputs),marker) for label,src,inputs,marker in tasks]
+ with concurrent.futures.ThreadPoolExecutor(3) as pool:
+     print("verified",sum(pool.map(check,tasks)),"reference outputs")

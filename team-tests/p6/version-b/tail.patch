@@ -1,0 +1,38 @@
+--- a/src/main/java/impl/opt/loop/ColumnPack.java
++++ b/src/main/java/impl/opt/loop/ColumnPack.java
+@@ -143,7 +143,15 @@
+                 pack.label(), tail.label()));
+         Local col = fn.freshReg(I32), row = fn.freshReg(I32), sum = fn.freshReg(V);
+         Local nextCol = Unroll.binary(fn, step, BinOp.ADD, col, Operand.i32(W));
+-        pack.addPhi(NaturalLoops.merge(col, j.start(), pre, nextCol, step));
++        // Keep at least one scalar column. When 6..16 remain, recompute a
++        // valid overlapping vector and commit only the unseen suffix.
++        Local lastBase = Unroll.binary(fn, step, BinOp.SUB, j.bound(), Operand.i32(W+1));
++        Local nextBase = fn.freshReg(I32), firstLane = fn.freshReg(I32);
++        Operand overlap = Unroll.compare(fn, step, CmpPred.SGT, nextCol, lastBase);
++        step.add(new Inst.Select(nextBase, overlap, lastBase, nextCol));
++        Operand skip = Unroll.binary(fn, step, BinOp.SUB, nextCol, nextBase);
++        pack.addPhi(NaturalLoops.merge(col, j.start(), pre, nextBase, step));
++        pack.addPhi(NaturalLoops.merge(firstLane, Operand.i32(0), pre, skip, step));
+         var emitter = new LoopVectorize.Emitter(fn, pack, loop, W);
+         Operand initial = emitter.broadcast(init);
+         Map<Operand, Operand> scalar = new HashMap<>(), wide = new HashMap<>();
+@@ -193,7 +201,7 @@
+             if (dest != null) names.put(i.def(), dest);
+         }
+         Local inc = Unroll.binary(fn, drain, BinOp.ADD, lane, Operand.i32(1));
+-        drain.addPhi(NaturalLoops.merge(lane, Operand.i32(0), loop, inc, drain));
++        drain.addPhi(NaturalLoops.merge(lane, firstLane, loop, inc, drain));
+         drain.add(new Inst.Branch(Unroll.compare(fn, drain, CmpPred.SLT, inc, Operand.i32(W)), drain.label(), step.label()));
+         for (Inst.Phi p : head.phis()) {
+             Operand start = p.valueFrom(pre.label()), after = nextCol;
+@@ -209,7 +217,8 @@
+             p.removePredecessor(pre.label());
+             p.incomings().add(new Inst.PhiIncoming(resume, tail.label()));
+         }
+-        step.add(new Inst.Branch(Unroll.compare(fn, step, CmpPred.SLT, Unroll.wide(fn, step, nextCol), limit),
++        Operand lastStart = Unroll.binary(fn, step, BinOp.SUB, j.bound(), Operand.i32(6));
++        step.add(new Inst.Branch(Unroll.compare(fn, step, CmpPred.SLE, nextCol, lastStart),
+                 pack.label(), tail.label()));
+         tail.add(new Inst.Jump(head.label()));
+         guarded.remove(pre);

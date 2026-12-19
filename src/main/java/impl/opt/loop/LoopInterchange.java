@@ -33,7 +33,7 @@ final class LoopInterchange {
                                   Set<String> region, Map<String, BasicBlock> blocks, Map<String, List<String>> preds,
                                   Map<BasicBlock, BasicBlock> guarded, Map<BasicBlock, BasicBlock> entries,
                                   Licm licm, Map<String, IrModule.StructDef> structs) {
-        if (head == latch || !hasPredecessors(preds, head, outerPre, latch) || head.phis().size() > 2
+        if (head == latch || !hasPredecessors(preds, head, outerPre, latch) || head.phis().size() > (LoopOptions.DUAL ? 3 : 2)
                 || !(latch.terminator() instanceof Inst.Branch outerBr)
                 || region.contains(outerBr.falseLabel())) return false;
 
@@ -58,7 +58,7 @@ final class LoopInterchange {
         if (!region.contains(innerPre.label()) || !region.contains(body.label()) || entries.get(body) != innerPre
                 || !hasPredecessors(preds, body, innerPre, body)
                 || !(innerPre.terminator() instanceof Inst.Jump enter) || !enter.targetLabel().equals(body.label())
-                || body.phis().size() > 2 || !(body.terminator() instanceof Inst.Branch innerBr)) return false;
+                || body.phis().size() > (LoopOptions.MULTI ? 5 : 2) || !(body.terminator() instanceof Inst.Branch innerBr)) return false;
         BasicBlock join = blocks.get(innerBr.falseLabel());
         if (guard != null && !((Inst.Branch) guard.terminator()).falseLabel().equals(join.label())) return false;
         if (guard == null ? !hasPredecessors(preds, join, body)
@@ -78,7 +78,8 @@ final class LoopInterchange {
 
         // Prefer interchange for all nests it already recognizes. The fallback
         // retains the original order of nonlinear recurrences and epilogues.
-        if (interchange(fn, outerPre, head, latch, region, blocks, guarded, licm, structs, prefix,
+        if (head.phis().size() <= 2 && body.phis().size() <= 2
+                && interchange(fn, outerPre, head, latch, region, blocks, guarded, licm, structs, prefix,
                 guard, innerPre, body, join, nest, defs, j, k, outerBr)) return true;
         return ColumnPack.tryPack(fn, outerPre, head, prefix, body, join, latch, j, k, defs,
                 guarded, licm, structs);

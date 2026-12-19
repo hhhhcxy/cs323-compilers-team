@@ -158,6 +158,13 @@ final class NaturalLoops {
         return loops;
     }
 
+    Map<BasicBlock,Integer> nesting() {
+        Map<BasicBlock,Integer> depths = new HashMap<>();
+        for (Loop loop : discover(CfgAnalysis.computeDominators(fn)))
+            for (String name : members(loop.head(), loop.latches())) depths.merge(blocks.get(name), 1, Integer::sum);
+        return depths;
+    }
+
     boolean smallForInlining() {
         var loops = discover(CfgAnalysis.computeDominators(fn));
         if (loops.isEmpty()) return true;
@@ -270,6 +277,8 @@ final class NaturalLoops {
             int before = fn.blocks().size();
             BasicBlock exit = blocks.get(br.falseLabel());
             normalizeReduction(head);
+            if (LoopOptions.ARGMIN && guarded.get(pre) == head
+                    && ArgExtremum.split(fn, pre, head, exit, guarded)) return true;
             if (guarded.get(pre) == head && AdjacentScan.exchange(fn, pre, head)) collapsed = true;
             else if (LoopVectorize.tryVectorize(fn, pre, head, exit, licm, structs)) collapsed = true;
             else if (ModularLoopOpt.tryExpand(fn, pre, head, exit)) collapsed = true;

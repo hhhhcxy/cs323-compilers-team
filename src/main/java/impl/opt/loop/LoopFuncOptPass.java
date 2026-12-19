@@ -41,7 +41,7 @@ public final class LoopFuncOptPass implements OptimizationPass {
             var structs = module.structMap();
             for (IrFunction fn : module.functions()) {
                 fn.syncSerialFloor();
-                if (!fn.blocks().isEmpty()) new NaturalLoops(fn).optimize(structs);
+                if (!fn.blocks().isEmpty()) TransposeTrial.run(module, fn, structs);
             }
         }
     }

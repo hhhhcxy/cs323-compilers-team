@@ -49,7 +49,7 @@ final class LoopVectorize {
 
     private LoopVectorize() {}
 
-    private static UnitCounter descending(BasicBlock pre, BasicBlock body, Map<Operand, Inst> defs) {
+    static UnitCounter descending(BasicBlock pre, BasicBlock body, Map<Operand, Inst> defs) {
         if (!(body.terminator() instanceof Inst.Branch br) || !br.trueLabel().equals(body.label())
                 || !(defs.get(br.condition()) instanceof Inst.ICmp cmp)) return null;
         for (Inst.Phi phi : body.phis()) {

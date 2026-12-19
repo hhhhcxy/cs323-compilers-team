@@ -1,5 +1,7 @@
 # P6 编译器对照测试
 
+第八次 Version B 的[正式成绩与优化策略](../../OPTIMIZATIONS.md#round-8)、[专项测试与复现命令](../../VERSION_B_PLAN.md)和[本地对照数据](version-b/version-b.csv)已归档。下方为通用测试流程。
+
 从仓库根目录运行。默认对照同源 C、改动前的 `e56bd8f` 和当前工作区（含未提交的代码）。使用 `--aggressive` 才会额外编译归档实验版。脚本复制源码到独立的 `/tmp/cs323-p6-*` 目录，不会切换分支、改写当前源码或覆盖 `submission.zip`。
 
 ```bash

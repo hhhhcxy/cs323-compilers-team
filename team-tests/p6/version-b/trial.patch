@@ -1,0 +1,125 @@
+--- a/src/main/java/impl/opt/loop/NaturalLoops.java
++++ b/src/main/java/impl/opt/loop/NaturalLoops.java
+@@ -158,6 +158,13 @@
+         return loops;
+     }
+
++    Map<BasicBlock,Integer> nesting() {
++        Map<BasicBlock,Integer> depths = new HashMap<>();
++        for (Loop loop : discover(CfgAnalysis.computeDominators(fn)))
++            for (String name : members(loop.head(), loop.latches())) depths.merge(blocks.get(name), 1, Integer::sum);
++        return depths;
++    }
++
+     boolean smallForInlining() {
+         var loops = discover(CfgAnalysis.computeDominators(fn));
+         if (loops.isEmpty()) return true;
+--- a/src/main/java/impl/opt/loop/LoopFuncOptPass.java
++++ b/src/main/java/impl/opt/loop/LoopFuncOptPass.java
+@@ -41,7 +41,7 @@
+             var structs = module.structMap();
+             for (IrFunction fn : module.functions()) {
+                 fn.syncSerialFloor();
+-                if (!fn.blocks().isEmpty()) new NaturalLoops(fn).optimize(structs);
++                if (!fn.blocks().isEmpty()) TransposeTrial.run(module, fn, structs);
+             }
+         }
+     }
+--- /dev/null
++++ b/src/main/java/impl/opt/loop/TransposeTrial.java
+@@ -0,0 +1,95 @@
++package impl.opt.loop;
++
++import impl.ir.*;
++import java.util.*;
++
++/** Experimental. Only for in-bounds SPL array subscripts. */
++final class TransposeTrial {
++    private static final IrType I32 = IrType.I32.INSTANCE;
++
++    static void run(IrModule m, IrFunction f, Map<String,IrModule.StructDef> structs) {
++        NaturalLoops normal = new NaturalLoops(f);
++        var candidates = new LinkedHashSet<Operand.Global>();
++        for (var g : m.globals()) {
++            if (g.valueType() instanceof IrType.Array a && a.element() instanceof IrType.Array r
++                && r.element() == I32 && a.length() == r.length() && a.length() >= 64
++                && g.symbol().valueType().equals(a)) candidates.add(g.symbol());
++        }
++        IrFunction trial = null;
++        Operand.Global chosen = null;
++        if (!candidates.isEmpty() && f.blocks().size() < 150) {
++            Map<BasicBlock,Integer> depths = normal.nesting();
++            if (depths.containsValue(3)) {
++                for (var g : candidates) {
++                    if (eligible(m, f, g, depths)) {
++                        chosen = g;
++                        trial = copySwapped(f,g);
++                        break;
++                    }
++                }
++            }
++        }
++        normal.optimize(structs);
++        if (trial == null || vectorRead(f, chosen)) return;
++        new NaturalLoops(trial).optimize(structs);
++        if (!vectorRead(trial, chosen)) return;
++        f.blocks().clear();
++        f.blocks().addAll(trial.blocks());
++        f.syncSerialFloor();
++    }
++
++    private static boolean eligible(IrModule m, IrFunction f, Operand.Global g, Map<BasicBlock,Integer> depth) {
++        var addresses = new HashMap<Operand, Inst.Gep>();
++        for (var fn : m.functions()) for (var b : fn.blocks()) for (var i : b.instructions()) {
++            if (!i.uses().contains(g)) continue;
++            if (fn != f || !(i instanceof Inst.Gep a) || !a.basePtr().equals(g)
++                || !a.baseType().equals(g.valueType()) || a.indices().size() != 3
++                || !a.indices().get(0).equals(Operand.i32(0))
++                || a.indices().stream().anyMatch(x -> x.type()!=I32 || x instanceof Operand.Undef)) return false;
++            addresses.put(a.def(), a);
++        }
++        if (addresses.isEmpty()) return false;
++        var defs = NaturalLoops.definitions(f.blocks());
++        int hot = 0, stores = 0;
++        for (var b : f.blocks()) for (var i : b.instructions()) for (var o : i.uses()) {
++            var a = addresses.get(o);
++            if (a == null) continue;
++            int d=depth.getOrDefault(b,0);
++            if (i instanceof Inst.Store s && s.address().equals(o) && s.value().type()==I32 && s.align()<=4) {
++                if (d>=3) return false;
++                stores++;
++            } else if (i instanceof Inst.Load l && l.address().equals(o) && l.def().type()==I32 && l.align()<=4) {
++                if (d>=3) {
++                    if (!(defs.get(a.indices().get(1)) instanceof Inst.Phi phi)
++                            || f.blocks().stream().noneMatch(h -> depth.getOrDefault(h,0)==d && h.phis().contains(phi))) return false;
++                    hot++;
++                }
++            } else return false;
++        }
++        return stores==1 && hot==1;
++    }
++
++    private static IrFunction copySwapped(IrFunction f, Operand.Global g) {
++        var r=new IrFunction(f.name(),f.returnType(),f.parameters());
++        for (var b : f.blocks()) {
++            BasicBlock out=new BasicBlock(b.label());
++            for (var i : b.instructions()) {
++                var inst=i.copyWith(i.def(), x->x, x->x);
++                if (inst instanceof Inst.Gep gep && gep.basePtr().equals(g))
++                    Collections.swap(gep.indices(),1,2);
++                out.add(inst);
++            }
++            r.blocks().add(out);
++        }
++        r.syncSerialFloor();
++        return r;
++    }
++
++    private static boolean vectorRead(IrFunction f, Operand.Global g) {
++        var geps=NaturalLoops.geps(f);
++        for (var b : f.blocks()) for (var i : b.instructions())
++            if(i instanceof Inst.Load l && l.def().type() instanceof IrType.Vector
++               && NaturalLoops.memoryRoot(geps,l.address()).equals(g)) return true;
++        return false;
++    }
++}

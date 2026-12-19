@@ -1,0 +1,20 @@
+--- a/src/main/java/impl/opt/loop/LoopInterchange.java
++++ b/src/main/java/impl/opt/loop/LoopInterchange.java
+@@ -33,7 +33,7 @@
+                                   Set<String> region, Map<String, BasicBlock> blocks, Map<String, List<String>> preds,
+                                   Map<BasicBlock, BasicBlock> guarded, Map<BasicBlock, BasicBlock> entries,
+                                   Licm licm, Map<String, IrModule.StructDef> structs) {
+-        if (head == latch || !hasPredecessors(preds, head, outerPre, latch) || head.phis().size() > 2
++        if (head == latch || !hasPredecessors(preds, head, outerPre, latch) || head.phis().size() > 3
+                 || !(latch.terminator() instanceof Inst.Branch outerBr)
+                 || region.contains(outerBr.falseLabel())) return false;
+
+@@ -78,7 +78,7 @@
+
+         // Prefer interchange for all nests it already recognizes. The fallback
+         // retains the original order of nonlinear recurrences and epilogues.
+-        if (interchange(fn, outerPre, head, latch, region, blocks, guarded, licm, structs, prefix,
++        if (head.phis().size() <= 2 && interchange(fn, outerPre, head, latch, region, blocks, guarded, licm, structs, prefix,
+                 guard, innerPre, body, join, nest, defs, j, k, outerBr)) return true;
+         return ColumnPack.tryPack(fn, outerPre, head, prefix, body, join, latch, j, k, defs,
+                 guarded, licm, structs);
