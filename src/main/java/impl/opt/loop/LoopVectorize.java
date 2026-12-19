@@ -9,6 +9,7 @@ import impl.ir.IrModule;
 import impl.ir.IrType;
 import impl.ir.Operand;
 import impl.ir.Operand.Local;
+import impl.opt.loop.NaturalLoops.PointerRange;
 import impl.opt.loop.NaturalLoops.UnitCounter;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -36,6 +37,7 @@ final class LoopVectorize {
                            Shift shift, int offset, int fields) {}
     private record Field(Address address, int index) {}
     private record Access(Operand pointer, Address address, boolean write) {}
+    private record AliasPair(Access store, Access other) {}
     private record InvariantRead(Operand index, int storeOffset) {}
     private record IndexOffset(Operand base, int offset) {}
     private record ElementPath(Operand base, IrType type, List<Operand> indices) {}
@@ -68,7 +70,7 @@ final class LoopVectorize {
 
     static boolean tryVectorize(IrFunction fn, BasicBlock pre, BasicBlock body, BasicBlock exit,
                                 Licm licm, Map<String, IrModule.StructDef> structs) {
-        if (body.instructions().size() > 80) return false;
+        if (body.instructions().size() > 120) return false;
         Map<Operand, Inst> defs = NaturalLoops.definitions(List.of(body));
         UnitCounter counter = NaturalLoops.unitCounter(body, pre, body, defs);
         int step = counter == null ? -1 : 1;
@@ -144,7 +146,8 @@ final class LoopVectorize {
         }
         Set<InvariantRead> invariantReads = new LinkedHashSet<>();
         Set<Shift> descendingReads = new LinkedHashSet<>();
-        if (memory.isEmpty() || !independent(fn, licm, accesses, geps, invariantReads, descendingReads, step))
+        Set<AliasPair> aliases = new LinkedHashSet<>();
+        if (memory.isEmpty() || !independent(fn, licm, accesses, geps, invariantReads, descendingReads, aliases, step))
             return false;
 
         // Walk backwards so nested index expressions used only by GEPs disappear as a unit.
@@ -178,7 +181,7 @@ final class LoopVectorize {
         // Charge interleaved loads for their extra chunks and keep wide i64 products single.
         Plan plan = new Plan(counter, step, reductions, skip, memory, extrema, vectorIv,
                 cost <= 13 && reductions.size() <= 2 && !expensive);
-        emit(fn, pre, body, exit, plan, invariantReads, descendingReads);
+        emit(fn, pre, body, exit, plan, invariantReads, descendingReads, aliases);
         return true;
     }
 
@@ -219,8 +222,7 @@ final class LoopVectorize {
                 case ADD, SUB, MUL, AND, OR, XOR -> true;
                 case SHL, LSHR, ASHR -> bin.right() instanceof Operand.IntConst amount
                         && amount.value() >= 0 && amount.value() < 32;
-                case SDIV, SREM -> bin.right() instanceof Operand.IntConst c
-                        && Math.abs(c.value()) >= 2 && c.value() != Integer.MIN_VALUE;
+                case SDIV, SREM -> bin.right() instanceof Operand.IntConst c && c.value() != 0;
                 default -> false;
             };
         }
@@ -257,7 +259,7 @@ final class LoopVectorize {
             var def = structs.get(struct.name());
             if (def == null || (loaded == I32 ? last == indices.size() - 1 : !type.equals(loaded))) return null;
             fields = def.fields().size();
-            if ((fields != 2 && fields != 4) || field < 0 || field >= fields
+            if ((fields != 2 && fields != 3 && fields != 4) || field < 0 || field >= fields
                     || def.fields().stream().anyMatch(t -> t != I32)) return null;
         } else if (type != I32 || loaded != I32) return null;
         List<Operand> prefix = indices.subList(0, last);
@@ -312,7 +314,7 @@ final class LoopVectorize {
 
     private static boolean independent(IrFunction fn, Licm licm, List<Access> accesses,
                                        Map<Operand, Inst.Gep> geps, Set<InvariantRead> invariantReads,
-                                       Set<Shift> descendingReads, int step) {
+                                       Set<Shift> descendingReads, Set<AliasPair> aliases, int step) {
         if (accesses.stream().noneMatch(Access::write)) return true;
         var defs = NaturalLoops.definitions(fn.blocks());
         for (int i = 0; i < accesses.size(); i++) {
@@ -324,10 +326,19 @@ final class LoopVectorize {
                 // Check dependence across all lanes for accesses sharing a root.
                 if (NaturalLoops.distinctMemoryRoots(licm, geps, store.pointer(), other.pointer())) continue;
                 Address a = store.address(), b = other.address();
+                Operand root = NaturalLoops.memoryRoot(geps, store.pointer());
+                Operand otherRoot = NaturalLoops.memoryRoot(geps, other.pointer());
+                if (!root.equals(otherRoot)) {
+                    if (a.fields() != 1 || !fn.parameters().contains(root) && !fn.parameters().contains(otherRoot))
+                        return false;
+                    // A null address here is an invariant i32 load. Check a
+                    // store/store pair only once, even if both roots are parameters.
+                    if (!other.write() || i < j) aliases.add(new AliasPair(store, other));
+                    if (aliases.size() > 4) return false;
+                    continue;
+                }
                 if (b != null && b.fields() > 1) return false;
                 if (a.equals(b) && (other.write() || j < i)) continue;
-                // Different stores on the same root invalidate the load-before-store proof.
-                if (other.write()) return false;
                 if (b == null) {
                     if (a.shift() != NONE) return false;
                     Inst.Gep gep = geps.get(other.pointer());
@@ -344,6 +355,10 @@ final class LoopVectorize {
                 }
                 if (!a.base().equals(b.base()) || !a.type().equals(b.type())
                         || a.prefix().size() != b.prefix().size()) return false;
+                if (other.write()) {
+                    if (!a.shift().equals(b.shift()) || !disjointRows(a, b, defs)) return false;
+                    continue;
+                }
                 if (!a.shift().equals(b.shift())) {
                     // Descending load-before-store: read at or below the current index,
                     // strictly below all earlier writes. Guard the shift sign and both endpoints.
@@ -425,24 +440,22 @@ final class LoopVectorize {
                 : new IndexOffset(index, offset);
     }
 
-    private static Local extend(IrFunction fn, BasicBlock pre, Operand value) {
-        Local wide = fn.freshReg(I64);
-        pre.insertBeforeTerminator(new Inst.Cast(wide, Inst.CastOp.SEXT, value));
-        return wide;
-    }
+    private record Guard(BasicBlock entry, Operand trips, Operand split, Operand remaining) {}
 
-    private static Operand guard(IrFunction fn, BasicBlock pre, BasicBlock dispatch, BasicBlock tail,
-                                 Plan plan, Set<InvariantRead> invariantReads, Set<Shift> descendingReads) {
+    private static Guard guard(IrFunction fn, BasicBlock pre, BasicBlock dispatch, BasicBlock tail,
+                               Plan plan, Set<InvariantRead> invariantReads, Set<Shift> descendingReads,
+                               Set<AliasPair> aliases) {
         UnitCounter counter = plan.counter();
         boolean down = plan.step() < 0;
         boolean inclusive = counter.predicate() == CmpPred.SLE || counter.predicate() == CmpPred.SGE;
-        Local start = extend(fn, pre, counter.start()), bound = extend(fn, pre, counter.bound());
+        Local start = Unroll.wide(fn, pre, counter.start()), bound = Unroll.wide(fn, pre, counter.bound());
         Local trips = Unroll.binary(fn, pre, BinOp.SUB, down ? start : bound, down ? bound : start);
         if (inclusive) trips = Unroll.binary(fn, pre, BinOp.ADD, trips, Operand.i64(1));
-        // Stop before a broadcast address is overwritten. The scalar loop resumes there,
-        // even when the shortened trip count is a multiple of the vector width.
+        Operand total = trips, split = null, remaining = null;
+        // With several possible conflicts or carried reductions, let the original
+        // scalar tail finish from the first conflict as before.
         for (InvariantRead read : invariantReads) {
-            Local column = extend(fn, pre, read.index());
+            Local column = Unroll.wide(fn, pre, read.index());
             if (read.storeOffset() != 0)
                 column = Unroll.binary(fn, pre, BinOp.SUB, column, Operand.i64(read.storeOffset()));
             Local distance = Unroll.binary(fn, pre, BinOp.SUB, down ? start : column, down ? column : start);
@@ -452,8 +465,13 @@ final class LoopVectorize {
             Local safeTrips = fn.freshReg(I64);
             pre.insertBeforeTerminator(new Inst.Select(safeTrips, limit, distance, trips));
             trips = safeTrips;
+            if (invariantReads.size() == 1 && plan.reductions().isEmpty()) {
+                split = limit;
+                Operand suffix = Unroll.binary(fn, pre, BinOp.SUB, total, distance);
+                remaining = Unroll.binary(fn, pre, BinOp.SUB, suffix, Operand.i64(1));
+            }
         }
-        Local enough = Unroll.compare(fn, pre, CmpPred.SGE, trips, Operand.i64(4));
+        Local enough = Unroll.compare(fn, pre, CmpPred.SGE, split == null ? trips : total, Operand.i64(4));
         if (inclusive) {
             int extreme = down ? Integer.MIN_VALUE : Integer.MAX_VALUE;
             Local finite = Unroll.compare(fn, pre, CmpPred.NE, counter.bound(), Operand.i32(extreme));
@@ -473,7 +491,7 @@ final class LoopVectorize {
             int min = entry.getValue()[0], max = entry.getValue()[1];
             Operand low = down ? bound : start, high = down ? start : bound;
             if (shift != NONE) {
-                Operand delta = extend(fn, pre, shift.invariant());
+                Operand delta = Unroll.wide(fn, pre, shift.invariant());
                 BinOp op = shift.subtract() ? BinOp.SUB : BinOp.ADD;
                 low = Unroll.binary(fn, pre, op, low, delta);
                 high = Unroll.binary(fn, pre, op, high, delta);
@@ -494,8 +512,51 @@ final class LoopVectorize {
                 enough = Unroll.binary(fn, pre, BinOp.AND, enough, safe);
             }
         }
-        pre.setTerminator(new Inst.Branch(enough, dispatch.label(), tail.label()));
-        return trips;
+        BasicBlock entry = pre;
+        if (!aliases.isEmpty()) {
+            entry = new BasicBlock(fn.freshLabel("vecAlias"));
+            fn.blocks().add(entry);
+            pre.setTerminator(new Inst.Branch(enough, entry.label(), tail.label()));
+            for (Inst.Phi phi : tail.phis())
+                phi.incomings().add(new Inst.PhiIncoming(phi.valueFrom(pre.label()), entry.label()));
+            Operand low = down ? bound : start;
+            if (down && !inclusive) low = Unroll.binary(fn, entry, BinOp.ADD, low, Operand.i64(1));
+            Map<Access, PointerRange> cache = new HashMap<>();
+            Operand safe = null;
+            for (AliasPair pair : aliases) {
+                PointerRange a = range(fn, entry, pair.store(), low, total, cache);
+                PointerRange b = range(fn, entry, pair.other(), low, total, cache);
+                Operand apart = NaturalLoops.disjoint(fn, entry, a, b);
+                safe = safe == null ? apart : Unroll.binary(fn, entry, BinOp.AND, safe, apart);
+            }
+            entry.add(new Inst.Branch(safe, dispatch.label(), tail.label()));
+        } else pre.setTerminator(new Inst.Branch(enough, dispatch.label(), tail.label()));
+        return new Guard(entry, trips, split, remaining);
+    }
+
+    // The guard proves all subscripts fit in signed i32. Compute the half-open
+    // interval in i64, including every i32 in an interleaved vector load.
+    private static PointerRange range(IrFunction fn, BasicBlock block, Access access,
+                                      Operand low, Operand total, Map<Access, PointerRange> cache) {
+        if (cache.containsKey(access)) return cache.get(access);
+        Address a = access.address();
+        Operand first = access.pointer(), length = Operand.i64(1);
+        if (a != null) {
+            Shift shift = a.shift();
+            if (shift != NONE)
+                low = Unroll.binary(fn, block, shift.subtract() ? BinOp.SUB : BinOp.ADD,
+                        low, Unroll.wide(fn, block, shift.invariant()));
+            if (a.offset() != 0) low = Unroll.binary(fn, block, BinOp.ADD, low, Operand.i64(a.offset()));
+            List<Operand> indices = new ArrayList<>(a.prefix());
+            indices.add(low);
+            Local ptr = fn.freshReg(IrType.Ptr.INSTANCE);
+            block.add(new Inst.Gep(ptr, a.type(), a.base(), indices));
+            first = ptr;
+            length = a.fields() == 1 ? total : Unroll.binary(fn, block, BinOp.MUL, total, Operand.i64(a.fields()));
+        }
+        PointerRange result = new PointerRange(first, NaturalLoops.advanceI32(fn, block, first, length));
+        cache.put(access, result);
+        return result;
     }
 
     private static Local merge(IrFunction fn, BasicBlock join, Operand a, BasicBlock fromA,
@@ -506,11 +567,26 @@ final class LoopVectorize {
     }
 
     private static void emit(IrFunction fn, BasicBlock pre, BasicBlock tail, BasicBlock exit, Plan plan,
-                             Set<InvariantRead> invariantReads, Set<Shift> descendingReads) {
+                             Set<InvariantRead> invariantReads, Set<Shift> descendingReads, Set<AliasPair> aliases) {
         UnitCounter counter = plan.counter();
-        BasicBlock check = new BasicBlock(fn.freshLabel("vecCheck"));
-        Operand trips = guard(fn, pre, check, tail, plan, invariantReads, descendingReads);
-        Operand current = counter.start();
+        BasicBlock dispatch = new BasicBlock(fn.freshLabel("vecCheck"));
+        BasicBlock check = dispatch;
+        Guard guard = guard(fn, pre, dispatch, tail, plan, invariantReads, descendingReads, aliases);
+        Operand trips = guard.trips(), start = counter.start();
+        BasicBlock conflict = null;
+        Local pending = null, cursor = null;
+        Operand resume = null;
+        if (guard.split() != null) {
+            conflict = new BasicBlock(fn.freshLabel("vecConflict"));
+            cursor = fn.freshReg(I32);
+            Map<Operand, Operand> values = Unroll.cloneLane(fn, tail, conflict,
+                    Map.of(counter.iv().def(), cursor), Set.of(counter.test()));
+            resume = values.get(counter.next().def());
+            start = merge(fn, dispatch, start, guard.entry(), resume, conflict);
+            trips = merge(fn, dispatch, trips, guard.entry(), guard.remaining(), conflict);
+            pending = merge(fn, dispatch, guard.split(), guard.entry(), Operand.i1(false), conflict);
+        }
+        Operand current = start;
         Map<Reduction, Operand> scalars = new HashMap<>();
         for (Reduction r : plan.reductions()) scalars.put(r, r.phi().valueFrom(pre.label()));
 
@@ -534,7 +610,7 @@ final class LoopVectorize {
             Operand bits = Unroll.binary(fn, check, BinOp.AND, count, Operand.i32(main ? -size : size));
             Operand take = Unroll.compare(fn, check, CmpPred.NE, bits, Operand.i32(0));
             Operand span = main ? bits : Unroll.binary(fn, check, BinOp.AND, count, Operand.i32(-size));
-            Operand end = Unroll.binary(fn, check, plan.step() > 0 ? BinOp.ADD : BinOp.SUB, counter.start(), span);
+            Operand end = Unroll.binary(fn, check, plan.step() > 0 ? BinOp.ADD : BinOp.SUB, start, span);
             check.add(new Inst.Branch(take, setup.label(), join.label()));
             Operand iv = main ? fn.freshReg(I32) : current;
             Emitter emitter = new Emitter(fn, plan, setup, body, width);
@@ -579,6 +655,19 @@ final class LoopVectorize {
             check = join;
         }
 
+        if (conflict != null) {
+            // Run the 0..3 unprocessed lanes and exactly the conflict lane in
+            // scalar order. The shared dispatch reloads broadcasts on re-entry,
+            // even when either vector segment is empty.
+            BasicBlock finish = new BasicBlock(fn.freshLabel("vecFinish"));
+            Local splitIv = Unroll.binary(fn, check, plan.step() > 0 ? BinOp.ADD : BinOp.SUB, start, count);
+            check.add(new Inst.Branch(pending, conflict.label(), finish.label()));
+            conflict.addPhi(NaturalLoops.merge(cursor, current, check, resume, conflict));
+            Operand atSplit = Unroll.compare(fn, conflict, CmpPred.EQ, cursor, splitIv);
+            conflict.add(new Inst.Branch(atSplit, dispatch.label(), conflict.label()));
+            fn.blocks().addAll(List.of(check, conflict));
+            check = finish;
+        }
         BasicBlock done = new BasicBlock(fn.freshLabel("vecDone"));
         Map<Operand, Operand> last = new HashMap<>();
         last.put(counter.iv().def(), Unroll.binary(fn, check, BinOp.SUB, current, Operand.i32(plan.step())));
@@ -772,6 +861,12 @@ final class LoopVectorize {
         }
 
         private Operand deinterleave(Operand[] chunks, int field) {
+            if (chunks.length == 3) {
+                Operand ab = shuffle(body, chunks[0], chunks[1],
+                        mask(i -> 3 * i + field < 2 * width ? 3 * i + field : 0));
+                return shuffle(body, ab, chunks[2],
+                        mask(i -> 3 * i + field < 2 * width ? i : width + (3 * i + field - 2 * width)));
+            }
             Operand parity = mask(i -> 2 * i + (field & 1));
             Operand lo = shuffle(body, chunks[0], chunks[1], parity);
             if (chunks.length == 2) return lo;
@@ -782,6 +877,10 @@ final class LoopVectorize {
         private Operand division(Inst.Binary bin, Operand x) {
             int divisor = ((Operand.IntConst) bin.right()).asI32();
             long ad = Math.abs((long) divisor);
+            if (ad == 1) {
+                if (bin.op() == BinOp.SREM) return lanes(0);
+                return divisor == 1 ? x : Unroll.binary(fn, body, BinOp.SUB, lanes(0), x);
+            }
             int k = 63 - Long.numberOfLeadingZeros(ad);
             Operand quotient;
             if ((ad & (ad - 1)) == 0) {

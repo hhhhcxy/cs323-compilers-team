@@ -87,10 +87,28 @@ final class NaturalLoops {
         };
     }
 
+    static Operand memoryRoot(Map<Operand, Inst.Gep> geps, Operand ptr) {
+        while (geps.containsKey(ptr)) ptr = geps.get(ptr).basePtr();
+        return ptr;
+    }
+
     static boolean distinctMemoryRoots(Licm licm, Map<Operand, Inst.Gep> geps, Operand a, Operand b) {
-        while (geps.containsKey(a)) a = geps.get(a).basePtr();
-        while (geps.containsKey(b)) b = geps.get(b).basePtr();
-        return !licm.mayAliasAddresses(a, IrType.I32.INSTANCE, b, IrType.I32.INSTANCE);
+        return !licm.mayAliasAddresses(memoryRoot(geps, a), IrType.I32.INSTANCE,
+                memoryRoot(geps, b), IrType.I32.INSTANCE);
+    }
+
+    record PointerRange(Operand start, Operand end) {}
+
+    static Local advanceI32(IrFunction fn, BasicBlock block, Operand ptr, Operand elements) {
+        Local next = fn.freshReg(IrType.Ptr.INSTANCE);
+        block.add(new Inst.Gep(next, IrType.I32.INSTANCE, ptr, List.of(elements)));
+        return next;
+    }
+
+    static Local disjoint(IrFunction fn, BasicBlock block, PointerRange a, PointerRange b) {
+        Local before = Unroll.compare(fn, block, Inst.CmpPred.ULE, a.end(), b.start());
+        Local after = Unroll.compare(fn, block, Inst.CmpPred.ULE, b.end(), a.start());
+        return Unroll.binary(fn, block, Inst.BinOp.OR, before, after);
     }
 
     static Map<Operand, Inst.Gep> geps(IrFunction fn) {

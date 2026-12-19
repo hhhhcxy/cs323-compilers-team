@@ -141,6 +141,9 @@ final class ControlFlow {
     }
 
     private static int pureInstCost(Inst inst) {
+        // Pointer range checks are conditional on valid, nonempty index
+        // intervals. Keep their address calculations behind that guard.
+        if (inst instanceof Inst.ICmp cmp && cmp.left().type() == IrType.Ptr.INSTANCE) return -1;
         if (inst instanceof Inst.Binary b) {
             if (!ScalarOptPass.safeBinary(b)) return -1;
             return switch (b.op()) {

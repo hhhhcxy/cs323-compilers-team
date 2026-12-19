@@ -8,8 +8,10 @@ import impl.ir.IrType;
 import impl.ir.Operand;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 final class Sroa {
     private static final int MAX_FIELDS = 16;
@@ -59,6 +61,19 @@ final class Sroa {
         for (StructDef def : structs.values()) {
             leafCount(new IrType.Struct(def.name()), structs, leafCache);
         }
+        // A subarray passed by address can be indexed beyond the projected
+        // part. Keep the original allocation for such derived pointers.
+        Set<Operand> escaped = new HashSet<>();
+        for (BasicBlock block : fn.blocks()) {
+            for (Inst inst : block.instructions()) {
+                if (inst instanceof Inst.Load) continue;
+                if (inst instanceof Inst.Store store) {
+                    if (store.value().type() == IrType.Ptr.INSTANCE) escaped.add(store.value());
+                } else {
+                    for (Operand use : inst.uses()) if (use.type() == IrType.Ptr.INSTANCE) escaped.add(use);
+                }
+            }
+        }
         // 每轮只剥去最外层，同时限制单对象总叶子数与单函数总栈槽预算，杜绝深层嵌套结构体指数爆炸。
         while (true) {
             int currentAllocas = countAllocas(fn);
@@ -66,11 +81,10 @@ final class Sroa {
             var candidates = MemoryOptPass.findSlots(fn,
                     type -> (type instanceof IrType.Struct s && structs.containsKey(s.name())
                             && structs.get(s.name()).fields().size() <= MAX_FIELDS
-                            || type instanceof IrType.Array a && a.length() > 0 && a.length() <= MAX_FIELDS
-                               && !(a.element() instanceof IrType.Array))
+                            || type instanceof IrType.Array a && a.length() > 0 && a.length() <= MAX_FIELDS)
                             && leafCount(type, structs, leafCache) <= MAX_TOTAL_LEAVES,
-                    (gep, type) -> gep.baseType().equals(type)
-                            && validIndices(gep.indices(), parts(type, structs).size()));
+                    (gep, type) -> gep.baseType().equals(type) && !escaped.contains(gep.dest())
+                            && validIndices(gep.indices(), type, structs));
             if (candidates.isEmpty()) return;
             Map<Operand, IrType> slots = new java.util.LinkedHashMap<>();
             int budget = currentAllocas;
@@ -122,11 +136,20 @@ final class Sroa {
         return structs.get(((IrType.Struct) type).name()).fields();
     }
 
-    private static boolean validIndices(List<Operand> indices, int count) {
-        return indices.size() >= 2
-                && indices.get(0) instanceof Operand.IntConst zero && zero.value() == 0
-                && indices.get(1) instanceof Operand.IntConst k
-                && k.value() >= 0 && k.value() < count;
+    private static boolean validIndices(List<Operand> indices, IrType type, Map<String, StructDef> structs) {
+        if (indices.size() < 2 || !(indices.get(0) instanceof Operand.IntConst zero) || zero.value() != 0)
+            return false;
+        // A dynamic or out-of-range suffix could reach the next row in the
+        // unsplit object, even when the first subscript is a valid constant.
+        for (int i = 1; i < indices.size(); i++) {
+            if (!(indices.get(i) instanceof Operand.IntConst k) || k.value() < 0) return false;
+            if (type instanceof IrType.Array a && k.value() < a.length()) type = a.element();
+            else if (type instanceof IrType.Struct s && structs.containsKey(s.name())
+                    && k.value() < structs.get(s.name()).fields().size()) {
+                type = structs.get(s.name()).fields().get(k.asI32());
+            } else return false;
+        }
+        return true;
     }
 
     private static void project(Inst.Gep gep, Inst.Alloca field, List<Inst> out,

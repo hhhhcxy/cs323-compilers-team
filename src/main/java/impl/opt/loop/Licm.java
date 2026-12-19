@@ -251,6 +251,10 @@ final class Licm {
         body.sort(Comparator.comparingInt(b -> order.get(b.label())));
         for (BasicBlock block : body) {
             boolean mustExecute = allowLoads && latches.stream().allMatch(l -> dom.dominates(block.label(), l));
+            // A conditional range check may only form its endpoint pointers
+            // after proving that the iteration interval is nonempty and finite.
+            if (!mustExecute && block.instructions().stream().anyMatch(inst ->
+                    inst instanceof Inst.ICmp cmp && cmp.left().type() == IrType.Ptr.INSTANCE)) continue;
             var it = block.instructions().listIterator();
             while (it.hasNext()) {
                 Inst inst = it.next();
