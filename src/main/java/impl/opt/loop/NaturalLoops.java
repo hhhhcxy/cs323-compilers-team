@@ -281,7 +281,6 @@ final class NaturalLoops {
                     && ArgExtremum.split(fn, pre, head, exit, guarded)) return true;
             if (guarded.get(pre) == head && AdjacentScan.exchange(fn, pre, head)) collapsed = true;
             else if (LoopVectorize.tryVectorize(fn, pre, head, exit, licm, structs)) collapsed = true;
-            else if (ModularLoopOpt.tryExpand(fn, pre, head, exit)) collapsed = true;
             else {
                 // Complete unrolling still wins for small constant loops. Keep
                 // strided address candidates intact for the final pointer pass.
